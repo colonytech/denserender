@@ -77,9 +77,9 @@ one frame adds `(dp, dl)` to `(p, l)` modulo `m`. the map is a bijection of the 
 
 ## boundary evaluation
 
-every primitive is drawn by one instanced quad or strip whose instance index is its record index. light adds into a floating-point target, so the result is independent of draw order.
+every primitive is drawn by one instanced quad or strip whose instance index is its record index. light adds into a 32-bit floating-point target on both engines, so the result is independent of draw order and a pixel that receives hundreds of small additions keeps every one of them. `--accum 16` selects a half-float target, which halves the memory of the accumulation pass.
 
-- **resolution.** radii are world units. the vertex stage convolves each profile with the pixel kernel, the circle of confusion of the lens and the open shutter, and rescales the amplitude so the flux stays constant. a splat smaller than a pixel keeps its light, and the same pack gives the same picture statistics at 1920 x 1080, 7680 x 4320 and 15360 x 8640.
+- **resolution.** radii are world units. the vertex stage convolves each profile with the pixel kernel, the circle of confusion of the lens and the open shutter, and rescales the amplitude so the flux stays constant. a splat smaller than a pixel keeps its light, and the mean luma of one pack holds within `0.02` across 1920 x 1080, 7680 x 4320 and 15360 x 8640.
 - **depth.** a primitive with `opacity > 0` absorbs. an extinction pass at a quarter of the size sums optical depth and its first two depth moments per pixel, and every emitter reads the share of absorbers in front of it. the pass is order-independent.
 - **bloom.** lobes are radii in units of the picture height, shared between the two pyramid levels that bracket them, so the look holds at every size.
 - **tone.** the film curve is `aces` or `agx` (with a contrast power and saturation), then srgb encoding with a one-code dither.
@@ -119,11 +119,12 @@ denserender scene build --protocol drsp1 --preset harmonic-knot --primitives 600
 denserender scene build --protocol drsp1 --preset lattice-crystal --out out/crystal
 denserender scene build --protocol drsp1 --spec spec.json --out out/custom
 denserender scene build --protocol drsp1 --points cloud.bin --points-format xyzsrgbi --out out/cloud
+denserender scene build --protocol drsp1 --spec spec.json --points cloud.bin:xyz --points stars.bin:xyzsrgbi --points shapes.json --out out/mixed
 denserender scene inspect out/knot
 denserender scene verify-seal out/knot
 ```
 
-`--points` ingests external data and repeats for several files:
+`--points` ingests external data and repeats for several files. `--points-format` names the layout of every file, and `FILE:FORMAT` names the layout of one file, so one pack takes several layouts:
 
 | format | record |
 | --- | --- |
@@ -141,25 +142,29 @@ a json point is `[x, y, z]`, `[x, y, z, r, g, b]`, `[x, y, z, r, g, b, radius, i
 denserender --backend metal frames --state out/knot --frames 0,36 --size 7680x4320 --out out/frames
 denserender --backend wgpu frames --state out/knot --frames 0 --size 1920x1080 --out out/frames
 denserender --backend metal film --state out/knot --frames 0-239 --size 3840x2160 --movie out/knot.mp4
+denserender --backend wgpu film --state out/knot --frames 0-239 --size 3840x2160 --movie out/knot.mp4 --digest 1
 denserender points --state out/knot --frames 0 --out out/points
 denserender gates --state out/knot
 ```
 
-`frames` writes srgb png files and prints, per frame, gpu time, the sha-256 of the bgra pixels and picture statistics (shares of near-black and blown-out pixels, mean luma). `points` writes the boundary read-out: the head position, tangent and lattice point of every primitive.
+`frames` writes srgb png files and prints, per frame, gpu time, the sha-256 of the bgra pixels and picture statistics (shares of near-black and blown-out pixels, mean luma). `film` encodes hevc through videotoolbox on both backends, the metal engine through the framework and the wgpu engine through ffmpeg, and tags the stream bt.709. `points` writes the boundary read-out: the head position, tangent and lattice point of every primitive.
 
 ## measured on apple m6
 
-one pack of `2,281,843` primitives (`2,278,929` splats, `2,188` ribbons, `683` arcs, `43` orbs; `182,547,520` stream bytes), compiled from `105` c11 capsule ports and two fourier-ring echo files:
+one pack of `2,271,836` primitives (`2,268,921` splats, `2,188` ribbons, `683` arcs, `44` orbs; `181,746,960` stream bytes), compiled from `105` c11 capsule ports and two fourier-ring echo files. frame times are medians of five runs, over frames `0` and `36`:
 
 | measurement | metal | wgpu over metal |
 | --- | ---: | ---: |
-| gpu time per frame at 7680 x 4320 | `27.3-28.0 ms` | `24.8-24.9 ms` |
-| gpu time per frame at 15360 x 8640 | `343.3 ms` | |
-| seal verification of the pack | `85.9 ms` | `66.9 ms` |
-| `1,800` forward steps on `4,561,910` state words | `2,706.6 ms` | `2,953.1 ms` |
+| gpu time per frame at 7680 x 4320, 32-bit accumulation | `28.3-28.5 ms` | `28.1-28.7 ms` |
+| gpu time per frame at 7680 x 4320, `--accum 16` | `26.5-26.7 ms` | `26.3-26.5 ms` |
+| gpu time per frame at 15360 x 8640, 32-bit accumulation | `64.7 ms` | |
+| gpu time per frame at 15360 x 8640, `--accum 16` | `57.1 ms` | `54.2 ms` |
+| seal verification of the pack | `54.4 ms` | `55.8 ms` |
+| `1,800` forward steps on `4,543,672` state words | `2,863.7 ms` of gpu time | `3,010.2 ms` of wall time |
+| `1,800` reverse steps | `2,802.6 ms` of gpu time | `2,963.4 ms` of wall time |
 | uncompute residual after `1,800` reverse steps | `0` | `0` |
 
-both backends reach the same state digest at frame `1800`. at 1920 x 1080 every sampled pixel of the two backends agrees within `2 / 255`, with a mean difference of `0.0068 / 255` and a luma correlation of `1.000000`.
+both backends reach the same state digest at frame `1800`. at 1920 x 1080 with 32-bit accumulation `98.45 %` of the `2,073,600` pixels of the two backends are identical, all but `1` agree within `2 / 255`, the largest difference is `3 / 255` and the mean difference is `0.0054 / 255`. with `--accum 16` on both, every sampled pixel agrees within `2 / 255`. the half-float picture stays within `2 / 255` of the 32-bit picture on `99.7 %` of the pixels and reaches `11 / 255` where hundreds of stars share one pixel.
 
 ## formal specification
 

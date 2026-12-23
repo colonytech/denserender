@@ -433,6 +433,7 @@ pub struct Args {
     pub scint: f32,
     pub splat_scale: f32,
     pub contrast: f32,
+    pub accum: u32,
     pub bgra: bool,
 }
 
@@ -488,6 +489,7 @@ impl Default for Args {
             scint: 0.0,
             splat_scale: 1.0,
             contrast: 1.0,
+            accum: 32,
             bgra: false,
         }
     }
@@ -523,9 +525,7 @@ pub fn parse_args() -> Args {
             "--splat-scale" => a.splat_scale = next(&mut i).parse().unwrap(),
             "--contrast" => a.contrast = next(&mut i).parse().unwrap(),
             "--bgra" => a.bgra = next(&mut i).parse::<i32>().unwrap() != 0,
-            "--accum" => {
-                let _ = next(&mut i);
-            }
+            "--accum" => a.accum = next(&mut i).parse().unwrap(),
             "--cut" => a.cut = next(&mut i),
             "--out" => a.out = next(&mut i),
             "--movie" => a.movie = next(&mut i),

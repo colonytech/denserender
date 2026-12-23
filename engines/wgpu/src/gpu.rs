@@ -999,6 +999,7 @@ pub struct D1Gpu {
     pub timestamp_period_ns: f32,
     pub spec_sha: String,
     pub compile_s: f64,
+    pub acc_fmt: wgpu::TextureFormat,
     pub prim_buf: wgpu::Buffer,
     pub first: [u32; 4],
     pub kind_count: [u32; 4],
@@ -1016,6 +1017,12 @@ pub struct D1Gpu {
     pub up_pipe: wgpu::RenderPipeline,
     pub tone_pipe: wgpu::RenderPipeline,
     pub samp: wgpu::Sampler,
+}
+
+impl D1Gpu {
+    pub fn accumulation(&self) -> &'static str {
+        if self.acc_fmt == wgpu::TextureFormat::Rgba32Float { "rgba32float" } else { "rgba16float" }
+    }
 }
 
 pub struct D1Slot {
@@ -1065,7 +1072,9 @@ fn d1_blend(mode: u32) -> Option<wgpu::BlendState> {
 }
 
 impl D1Gpu {
-    pub fn init(pack: &D1Pack) -> Self {
+    /// `accum` is the requested accumulation depth in bits per channel: 32 takes a 32-bit float target where the
+    /// adapter blends into one, 16 takes the half-float target every adapter blends into.
+    pub fn init(pack: &D1Pack, accum: u32) -> Self {
         let t0 = std::time::Instant::now();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
@@ -1082,6 +1091,16 @@ impl D1Gpu {
         let mut req_feat = wgpu::Features::empty();
         if has_ts {
             req_feat |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        // hundreds of small additions onto one bright pixel need more than the eleven mantissa bits of a half float,
+        // so the emission pass accumulates in 32-bit float wherever the adapter blends and filters that format
+        let f32_caps = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Float);
+        let f32_ok = adapter.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            && f32_caps.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE | wgpu::TextureFormatFeatureFlags::FILTERABLE)
+            && f32_caps.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        let acc_fmt = if accum != 16 && f32_ok { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::Rgba16Float };
+        if acc_fmt == wgpu::TextureFormat::Rgba32Float {
+            req_feat |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -1141,8 +1160,8 @@ impl D1Gpu {
         let adv_pipe = make_cp("d1_advance");
         let cmp_pipe = make_cp("d1_compose");
         let bnd_pipe = make_cp("d1_boundary");
-        let point_pipe = make_rp("d1_point_vs", "d1_point_fs", hdr, 1, strip);
-        let curve_pipe = make_rp("d1_curve_vs", "d1_curve_fs", hdr, 1, strip);
+        let point_pipe = make_rp("d1_point_vs", "d1_point_fs", acc_fmt, 1, strip);
+        let curve_pipe = make_rp("d1_curve_vs", "d1_curve_fs", acc_fmt, 1, strip);
         let point_ext_pipe = make_rp("d1_point_vs", "d1_point_ext_fs", hdr, 1, strip);
         let curve_ext_pipe = make_rp("d1_curve_vs", "d1_curve_ext_fs", hdr, 1, strip);
         let bright_pipe = make_rp("d1_fs_vs", "d1_bright_fs", hdr, 0, tri);
@@ -1171,6 +1190,7 @@ impl D1Gpu {
             timestamp_period_ns: ts_period,
             spec_sha,
             compile_s: t0.elapsed().as_secs_f64(),
+            acc_fmt,
             prim_buf,
             first: [pack.first[0] as u32, pack.first[1] as u32, pack.first[2] as u32, pack.first[3] as u32],
             kind_count: [
@@ -1205,7 +1225,7 @@ impl D1Gpu {
         let u_sz = std::mem::size_of::<D1U>() as u64;
         let u_buf = mk_buf(u_sz, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let u_ext_buf = mk_buf(u_sz, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let (_, acc_view) = make_tex(&self.device, w, h, hdr, false);
+        let (_, acc_view) = make_tex(&self.device, w, h, self.acc_fmt, false);
         let (_, mom_view) = make_tex(&self.device, mw, mh, hdr, false);
         let (_, rest_view) = make_tex(&self.device, 1, 1, hdr, false);
         let nb = bloom_w.len();

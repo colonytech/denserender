@@ -789,6 +789,8 @@ class Drsp1Stream:
                 self._grow(f[0:3], [2.0 * (abs(f[4 + i]) + abs(f[8 + i])) + r for i in range(3)])
 
     def stream(self, trail_samples: int, arc_samples: int) -> bytes:
+        # records keep their order of arrival inside each kind: neighbours in the stream are neighbours on screen,
+        # which is the order a tile renderer draws fastest
         counts = [len(s) // DRSP1_RECORD_BYTES for s in self.seg]
         hdr = _DRSP1_HDR.pack(
             DRSP1_MAGIC, DRSP1_VERSION, DRSP1_HEADER_BYTES, DRSP1_RECORD_BYTES, MMOD, 0,
@@ -1081,6 +1083,17 @@ def _preset_galaxy_cloud(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMix64
     }
 
 
+def _drsp1_deep_field(st: Drsp1Stream, rng: "SplitMix64", radius: float, count: int, cluster: int) -> None:
+    """a sparse shell of distant stars around a scene, so the frame holds light out to its corners."""
+    for _ in range(count):
+        d = _unit3(rng)
+        rr = radius * (0.75 + 0.5 * rng.f01())
+        st.add(POINT_SPLAT, tuple(rr * x for x in d), radius * (0.0011 + 0.0016 * rng.f01() ** 3),
+               blackbody_rgb(3500.0 + 9000.0 * rng.f01() ** 2), 0.5 * math.exp(1.1 * _gauss(rng)), 0.0,
+               shape=0.3 if rng.f01() < 0.04 else 0.0, cluster=cluster, l0=lattice_turns(rng.f01()),
+               dl=lattice_rate(0.011 * rng.f01()))
+
+
 def _preset_harmonic_knot(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMix64") -> Dict[str, Any]:
     n = int(spec.get("primitives", 60000))
     frames = int(spec.get("frames", 240))
@@ -1092,7 +1105,8 @@ def _preset_harmonic_knot(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMix6
     n_rib = max(kp * kq * 8, int(0.045 * n))
     n_orb = 6 * max(kp, kq)
     n_arc = 12 * kq
-    n_spark = max(0, n - n_rib - n_orb - n_arc - 1)
+    n_sky = int(0.05 * n)
+    n_spark = max(0, n - n_rib - n_orb - n_arc - n_sky - 1)
     for i in range(n_rib):  # strands of the knot, coloured by their place along it
         t = i / float(n_rib)
         lane = (i % 5 - 2) * 0.012
@@ -1133,6 +1147,7 @@ def _preset_harmonic_knot(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMix6
                (-1.8 * math.sin(th), 1.8 * math.cos(th), 0.0), b0, 0.3, 4,
                lattice_turns(t), lattice_turns(2.0 * t), lattice_rate(1.0 / 45.0), lattice_rate(1.0 / 120.0))
     st.add(ANALYTIC_ORB, (0.0, 0.0, 0.0), 0.42, (1.0, 0.80, 0.52), 1.15, 0.0, shape=0.0, cluster=5, dl=lattice_rate(1.0 / 60.0))
+    _drsp1_deep_field(st, rng, 12.0 * big, n_sky, 6)
     return {
         "frames": frames,
         "trail_samples": 32,
@@ -1140,8 +1155,9 @@ def _preset_harmonic_knot(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMix6
         "trail_stride": max(1, int(round(0.012 / max(delta * max(kp, kq), 1e-9)))),
         "camera": {"mode": "orbit", "target": [0.0, 0.0, 0.0], "radius": 4.4 * big, "elevation_deg": [30.0, 48.0],
                    "lens_mm": 40.0, "fstop": 11.0},
-        "look": {"exposure": 1.0, "bloom": 0.14, "scintillation": 0.25, "tonemap": "agx", "agx_contrast": 1.15, "saturation": 1.2},
-        "clusters": {"1": "strands", "2": "sparks", "3": "node orbs", "4": "axial filaments", "5": "core"},
+        "look": {"exposure": 1.0, "bloom": 0.14, "scintillation": 0.25, "tonemap": "agx", "agx_contrast": 1.15, "saturation": 1.2,
+                 "background": [0.0050, 0.0040, 0.0100]},
+        "clusters": {"1": "strands", "2": "sparks", "3": "node orbs", "4": "axial filaments", "5": "core", "6": "deep field"},
     }
 
 
@@ -1194,6 +1210,7 @@ def _preset_lattice_crystal(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMi
         w3 = [(0.0, 0.0, 0.5 * a0), (0.5 * a0, 0.0, 0.0), (0.0, 0.5 * a0, 0.0)][ax]
         st.add(PHASE_RIBBON, p, 0.008 * a0, (0.62, 1.0, 0.86), 1.2, 0.0, u3, w3, 0.0, 5,
                lattice_turns(wave_phase(p)), 0, lattice_rate((1.0 if r % 2 else -1.0) / 96.0), 0)
+    _drsp1_deep_field(st, rng, 11.0 * cells * a0, int(0.04 * n), 7)
     n_cloud = max(0, n - st.count())
     for c in range(n_cloud):  # electron clouds: splats on small inclined orbits around every site
         p = nodes[c % len(nodes)] if c % 3 else bodies[c % len(bodies)]
@@ -1212,8 +1229,9 @@ def _preset_lattice_crystal(st: Drsp1Stream, spec: Dict[str, Any], rng: "SplitMi
         "camera": {"mode": "orbit", "target": [0.0, 0.0, 0.0], "radius": 3.5 * cells * a0, "elevation_deg": [18.0, 30.0],
                    "azimuth_deg": [24.0, 384.0], "lens_mm": 50.0, "fstop": 5.6},
         "look": {"exposure": 1.0, "bloom": 0.12, "scintillation": 0.55, "arc_turns": 0.0, "arc_floor": 0.22, "tonemap": "agx",
-                 "agx_contrast": 1.15, "saturation": 1.15},
-        "clusters": {"1": "corner shells", "2": "body cores", "3": "axis bonds", "4": "diagonal bonds", "5": "plaquette rings", "6": "clouds"},
+                 "agx_contrast": 1.15, "saturation": 1.15, "background": [0.0036, 0.0056, 0.0096]},
+        "clusters": {"1": "corner shells", "2": "body cores", "3": "axis bonds", "4": "diagonal bonds", "5": "plaquette rings", "6": "clouds",
+                     "7": "deep field"},
     }
 
 
@@ -1499,7 +1517,7 @@ def main() -> int:
     b.add_argument("--spec", default="", help="Optional path to custom JSON scene specification")
     b.add_argument("--out", required=True, help="Output scene pack directory")
     b.add_argument("--points", action="append", default=[],
-                   help="drsp1: external point-cloud or filament file (.json or little-endian float32 .bin); repeatable")
+                   help="drsp1: external point-cloud or filament file, FILE or FILE:FORMAT (.json or little-endian float32 .bin); repeatable")
     b.add_argument("--points-format", default="auto", choices=["auto", "json", "xyz", "xyzrgb", "xyzsrgbi", "drsp1"],
                    help="drsp1: record layout of --points files (auto: .json as json, other files as xyzsrgbi)")
     b.add_argument("--primitives", type=int, default=0, help="drsp1: override the preset primitive count")
@@ -1556,7 +1574,13 @@ def main() -> int:
                 spec["frames"] = args.frames
             if args.seed >= 0:
                 spec["seed"] = args.seed
-            points = [(Path(f), args.points_format) for f in args.points]
+            points = []
+            for item in args.points:      # FILE, or FILE:FORMAT to mix layouts in one pack
+                path, _, fmt = item.rpartition(":")
+                if path and fmt in ("json", "xyz", "xyzrgb", "xyzsrgbi", "drsp1"):
+                    points.append((Path(path), fmt))
+                else:
+                    points.append((Path(item), args.points_format))
             print(json.dumps(build_drsp1_pack(spec, Path(args.out), points), indent=2))
             return 0
         preset = args.preset or "torus-lattice"

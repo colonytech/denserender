@@ -79,7 +79,7 @@ denserender --backend metal frames --state out/knot --frames 0,36 --size 7680x43
 denserender --backend wgpu frames --state out/knot --frames 0 --size 1920x1080 --out out/knot-frames
 ```
 
-on apple m6, one `drsp1` pack of 2,281,843 primitives (eight galaxies compiled from 105 c11 capsule ports around a pulsar and a fourier-ring disc) draws a 7680 × 4320 frame in 27.3 to 28.0 ms of gpu time on metal and 24.8 to 24.9 ms on wgpu, and a 15360 × 8640 frame in 343.3 ms. both backends reverse all 1,800 steps of its 4,561,910 state words with zero residual and reach the same state digest, and their 1920 × 1080 frames agree within 2 / 255 at every sampled pixel.
+on apple m6, one `drsp1` pack of 2,271,836 primitives (eight galaxies compiled from 105 c11 capsule ports around a pulsar and a fourier-ring disc) draws a 7680 × 4320 frame in 28.3 to 28.5 ms of gpu time on metal and 28.1 to 28.7 ms on wgpu, both accumulating in 32-bit float, and a 15360 × 8640 frame in 57.1 ms with half-float accumulation. both backends reverse all 1,800 steps of its 4,543,672 state words with zero residual and reach the same state digest, and 98.45 % of the pixels of their 1920 × 1080 frames are identical, the rest within 3 / 255.
 
 [docs/drsp1.md](docs/drsp1.md) specifies the wire format, the four primitive kinds, the sealed admission rule and the theorems. the [apple m6 receipt](receipts/drsp1-apple-m6-receipt.json) records the gates, frame digests and timings of that pack.
 

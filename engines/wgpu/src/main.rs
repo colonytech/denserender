@@ -856,9 +856,9 @@ fn run_d1_frames(g: &D1Gpu, pack: &D1Pack, look: &D1Look, a: &Args) -> i32 {
     println!(
         "{{\"protocol\": \"drsp1\", \"device\": \"{}\", \"backend\": \"{}\", \"compile_s\": {:.3}, \"size\": [{}, {}], \"cut\": \"{}\", \"primitives\": {}, \"kind_counts\": {},\n \
          \"seal224\": \"verified\", \"seal224_sha256\": \"{}\", \"seal_verify_ms\": {:.3}, \"shader_spec_sha256\": \"{}\",\n \
-         \"accumulation\": \"rgba16float\", \"bloom_levels\": {}, \"extinction_pass\": {}, \"tone_curve\": \"{}\", \"frames\": [",
+         \"accumulation\": \"{}\", \"bloom_levels\": {}, \"extinction_pass\": {}, \"tone_curve\": \"{}\", \"frames\": [",
         g.adapter_name, g.backend_name, g.compile_s, a.width, a.height, a.cut, pack.prims.len(), d1_kinds_json(pack),
-        pack.seal_sha, pack.seal_ms, g.spec_sha, slot.bloom_w.len(), ext_on, if look.agx { "agx" } else { "aces" }
+        pack.seal_sha, pack.seal_ms, g.spec_sha, g.accumulation(), slot.bloom_w.len(), ext_on, if look.agx { "agx" } else { "aces" }
     );
     let mut first = true;
     for &f in &a.frames {
@@ -925,14 +925,16 @@ fn run_d1_film(g: &D1Gpu, pack: &D1Pack, look: &D1Look, a: &Args) -> i32 {
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &sz, "-r", "30",
+            "-color_primaries", "bt709", "-color_trc", "bt709",
             "-i", "pipe:0", "-c:v", &codec, "-b:v", &br, "-g", "30", "-pix_fmt", "yuv420p",
-            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-movflags", "+faststart",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+            "-movflags", "+faststart",
         ]);
         if codec.starts_with("hevc") {
             cmd.args(["-tag:v", "hvc1"]);
         }
         cmd.arg(&a.movie);
-        encoder = format!("{} b:v={} g=30 pix_fmt=bgra", codec, br);
+        encoder = format!("{} b:v={} g=30 bgra in, yuv420p bt709 out", codec, br);
         child_opt = Some(cmd.stdin(Stdio::piped()).spawn().expect("failed to spawn ffmpeg"));
     }
     let t0 = Instant::now();
@@ -977,12 +979,12 @@ fn run_d1_film(g: &D1Gpu, pack: &D1Pack, look: &D1Look, a: &Args) -> i32 {
          \"primitives\": {},\n \"kind_counts\": {},\n \"lattice_modulus\": {},\n \"seal224_sha256\": \"{}\",\n \"shader_spec_sha256\": \"{}\",\n \
          \"render_wall_s\": {:.3},\n \"wall_s_including_file_finish\": {:.3},\n \"frames_per_second\": {:.3},\n \
          \"gpu_ms_per_frame\": {{\"sum\": {:.1}, \"median\": {:.3}, \"min\": {:.3}, \"max\": {:.3}}},\n \
-         \"encode\": {{\"settings\": \"{}\", \"file\": \"{}\", \"bytes\": {}}},\n \"frame_digest_chain_sha256\": \"{}\"\n}}\n",
+         \"encode\": {{\"settings\": \"{}\", \"file\": \"{}\", \"bytes\": {}}},\n \"frame_digest_chain_sha256\": {}\n}}\n",
         g.adapter_name, g.backend_name, a.cut, a.width, a.height, n_out, pack.prims.len(), d1_kinds_json(pack), D1_M,
         pack.seal_sha, g.spec_sha, t_render, t_total, n_out as f64 / t_total.max(1e-9),
         gsum, gpu_ms.get(gpu_ms.len() / 2).copied().unwrap_or(0.0), gpu_ms.first().copied().unwrap_or(0.0),
         gpu_ms.last().copied().unwrap_or(0.0), encoder, a.movie, out_bytes,
-        if a.digest { sha256_hex(&chain) } else { String::new() }
+        if a.digest { format!("\"{}\"", sha256_hex(&chain)) } else { "null".to_string() }
     );
     print!("{}", js);
     if !a.receipt.is_empty() {
@@ -1004,7 +1006,7 @@ fn run_drsp1(a: &Args) -> i32 {
         eprintln!("mode {} belongs to the aquarius-legacy protocol; drsp1 packs run gates, frames, film and points", a.mode);
         return 2;
     }
-    let g = D1Gpu::init(&pack);
+    let g = D1Gpu::init(&pack, a.accum);
     let look = d1_look(&pack, a);
     match a.mode.as_str() {
         "gates" => run_d1_gates(&g, &pack),
