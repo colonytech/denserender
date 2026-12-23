@@ -928,7 +928,11 @@ def _camera_record(frame: int, fps: float, pos: Any, target: Any, roll_deg: floa
 
 def drsp1_camera_track(cam: Dict[str, Any], frames: int, fps: float, lo: List[float], hi: List[float],
                        portrait: bool) -> bytes:
-    """frames + 1 camera records of 20 float64: an orbit, or keyframes eased between their frames."""
+    """frames + 1 camera records of 20 float64: an orbit, or keyframes eased between their frames.
+
+    the portrait cut stands where the landscape cut stands and widens its lens until both share one horizontal
+    field, so a scene framed for one cut is framed for the other and one pair of clip planes serves both."""
+    lens_cut = (20.25 / 36.0) if portrait else 1.0
     centre = [0.5 * (lo[i] + hi[i]) for i in range(3)]
     span = math.sqrt(sum((hi[i] - lo[i]) ** 2 for i in range(3)))
     lens = float(cam.get("lens_mm", 35.0))
@@ -956,10 +960,10 @@ def drsp1_camera_track(cam: Dict[str, Any], frames: int, fps: float, lo: List[fl
                 return v0 + (v1 - v0) * u
 
             buf += _camera_record(f, fps, mix("pos", [centre[0] + span, centre[1], centre[2]]), mix("target", centre),
-                                  mix("roll_deg", roll), mix("lens_mm", lens), mix("fstop", fstop), mix("focus", focus), portrait)
+                                  mix("roll_deg", roll), mix("lens_mm", lens) * lens_cut, mix("fstop", fstop), mix("focus", focus), portrait)
         return bytes(buf)
     target = [float(x) for x in cam.get("target", centre)]
-    half_fov = math.atan((10.125 if portrait else 18.0) / lens)
+    half_fov = math.atan(18.0 / lens)
     radius = float(cam.get("radius", 0.56 * span / math.tan(half_fov)))
     az0, az1 = [float(x) for x in cam.get("azimuth_deg", [0.0, 360.0])]
     el0, el1 = [float(x) for x in cam.get("elevation_deg", [22.0, 34.0])]
@@ -970,7 +974,7 @@ def drsp1_camera_track(cam: Dict[str, Any], frames: int, fps: float, lo: List[fl
         el = math.radians(el0 + (el1 - el0) * (0.5 - 0.5 * math.cos(math.tau * u)))
         r = radius * (1.0 + breathe * math.cos(math.tau * u))
         pos = (target[0] + r * math.cos(el) * math.cos(az), target[1] + r * math.cos(el) * math.sin(az), target[2] + r * math.sin(el))
-        buf += _camera_record(f, fps, pos, target, roll, lens, fstop, focus, portrait)
+        buf += _camera_record(f, fps, pos, target, roll, lens * lens_cut, fstop, focus, portrait)
     return bytes(buf)
 
 

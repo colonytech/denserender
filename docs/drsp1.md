@@ -77,7 +77,7 @@ one frame adds `(dp, dl)` to `(p, l)` modulo `m`. the map is a bijection of the 
 
 ## boundary evaluation
 
-every primitive is drawn by one instanced quad or strip whose instance index is its record index. light adds into a 32-bit floating-point target on both engines, so the result is independent of draw order and a pixel that receives hundreds of small additions keeps every one of them. `--accum 16` selects a half-float target, which halves the memory of the accumulation pass.
+every primitive is drawn by one instanced quad or strip whose instance index is its record index. light adds into a 32-bit floating-point target, so the result is independent of draw order and a pixel that receives hundreds of small additions keeps every one of them. the metal engine always takes that target; the wgpu engine takes it on every adapter that blends and filters the format and a half-float target on the others, and reports its choice as `accumulation`. `--accum 16` selects the half-float target, which halves the memory of the accumulation pass.
 
 - **resolution.** radii are world units. the vertex stage convolves each profile with the pixel kernel, the circle of confusion of the lens and the open shutter, and rescales the amplitude so the flux stays constant. a splat smaller than a pixel keeps its light, and the mean luma of one pack holds within `0.02` across 1920 x 1080, 7680 x 4320 and 15360 x 8640.
 - **depth.** a primitive with `opacity > 0` absorbs. an extinction pass at a quarter of the size sums optical depth and its first two depth moments per pixel, and every emitter reads the share of absorbers in front of it. the pass is order-independent.
@@ -134,7 +134,7 @@ denserender scene verify-seal out/knot
 | `xyzsrgbi` | `float32 x 8`: `x, y, z, size, r, g, b, intensity` |
 | `drsp1` | raw 80-byte wire records of any kinds |
 
-a json point is `[x, y, z]`, `[x, y, z, r, g, b]`, `[x, y, z, r, g, b, radius, intensity]` or an object such as `{"kind": "phase_ribbon", "pos": [0, 0, 0], "a": [4, 0, 0], "b": [0, 4, 0], "shape": 0.4, "color": [1, 0.6, 0.2], "radius": 0.02, "phase": 0.25, "rate": 0.001, "rate2": 0.0015}`. phases are turns and rates are turns per frame; `p0`, `l0`, `dp` and `dl` give lattice words directly. a spec sets `camera` (an orbit, or `keyframes`), `look`, `frames`, `trail_samples`, `arc_samples`, `trail_stride`, and `primitives`.
+a json point is `[x, y, z]`, `[x, y, z, r, g, b]`, `[x, y, z, r, g, b, radius, intensity]` or an object such as `{"kind": "phase_ribbon", "pos": [0, 0, 0], "a": [4, 0, 0], "b": [0, 4, 0], "shape": 0.4, "color": [1, 0.6, 0.2], "radius": 0.02, "phase": 0.25, "rate": 0.001, "rate2": 0.0015}`. phases are turns and rates are turns per frame; `p0`, `l0`, `dp` and `dl` give lattice words directly. a spec sets `camera` (an orbit, or `keyframes`), `look`, `frames`, `trail_samples`, `arc_samples`, `trail_stride`, and `primitives`. the compiler writes one camera file per cut: the portrait cut stands where the landscape cut stands and widens its lens until both share one horizontal field.
 
 ## rendering
 
