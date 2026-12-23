@@ -2,8 +2,9 @@
 """denserender — resolution-unbounded softspace gpu render engine cli.
 
 runs bijective lattice state verification, analytic arbitrary-resolution frame rendering, full film
-rendering, and procedural softspace scene compilation across apple silicon metal
-and cross-platform rust/wgpu (vulkan, metal, directx 12).
+rendering, and softspace scene compilation across apple silicon metal and cross-platform rust/wgpu
+(vulkan, metal, directx 12). a scene pack names its protocol in consts.json: drsp1 (the universal
+primitive stream) or aquarius-legacy (the twelve-vessel loop).
 """
 from __future__ import annotations
 
@@ -52,15 +53,18 @@ commands:
   film      Render and encode full HEVC/H.264 film with hardware encoder and receipt
   points    Materialize and dump exact GPU trail point buffers
   lens      Evaluate per-frame analytic depth-of-field lens partitions
-  scene     Compile or inspect custom Softspace scene packs (`scene presets|build|inspect`)
+  scene     Compile or inspect Softspace scene packs (`scene presets|build|inspect|verify-seal`)
   version   Print installed denserender backends and default scene pack path
 
 examples:
   denserender gates
   denserender frames --frames 0,900,1140 --size 3840x2160 --out out/frames
   denserender film --cut landscape --frames 0-1799 --movie out/film.mp4 --bitrate 40
+  denserender scene build --protocol drsp1 --preset harmonic-knot --out out/knot
+  denserender scene build --protocol drsp1 --points cloud.bin --points-format xyzsrgbi --out out/cloud
+  denserender gates --state out/knot
+  denserender --backend metal frames --state out/knot --frames 0,36 --size 7680x4320 --out out/knot-frames
   denserender scene build --preset torus-lattice --particles 48000 --out out/my-scene
-  denserender frames --state out/my-scene --frames 0,30,60 --size 1920x1080 --out out/my-frames
 """
     )
 

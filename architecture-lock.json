@@ -8,7 +8,8 @@
     "required_files": [
       "reverse_uno.lean",
       "jolt_spec.lean",
-      "cavity_core.lean"
+      "cavity_core.lean",
+      "drsp1_spec.lean"
     ],
     "required_theorems": [
       "capped_impl_violates_full_domain",
@@ -18,7 +19,18 @@
       "collapsing_distinguishable_states_violates_continuation",
       "list_tail_undo_not_injective",
       "overwrite_store_not_injective",
-      "decoupled_generation_breaks_confinement"
+      "decoupled_generation_breaks_confinement",
+      "drsp1_lattice_step_reversible",
+      "drsp1_frame_composition",
+      "drsp1_stream_uncompute_exact",
+      "drsp1_gpu_mulmod_exact",
+      "drsp1_gpu_frame_jump_exact",
+      "drsp1_cavity_tick_confined",
+      "drsp1_boundary_injective",
+      "drsp1_fixed_geometry_collapses_distinct_scenes",
+      "drsp1_resident_cavity_bounded",
+      "drsp1_seal_alteration_fails_closed",
+      "drsp1_seal_strip_ablation_sound"
     ],
     "allowed_axioms": [
       "propext",
@@ -31,7 +43,12 @@
     "c95_good_thomas_dft_4axes_f64",
     "c95_good_thomas_dft_verify",
     "c95_entropy_stratification_scale_gain",
-    "c95_entropy_stratification_verify"
+    "c95_entropy_stratification_verify",
+    "drsp1_lattice_step",
+    "drsp1_lattice_compose",
+    "drsp1_pack_validate",
+    "drsp1_seal_pack_224",
+    "drsp1_seal_verify_224"
   ],
   "forbidden_patterns": [
     "\\bSoftwareFallback\\b",

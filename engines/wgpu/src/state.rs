@@ -424,6 +424,16 @@ pub struct Args {
     pub resolve: f32,
     pub shutter_samples: f32,
     pub bloom_w: [f32; 9],
+    // drsp1: the options given on the command line take the place of the pack's sealed look
+    pub given: std::collections::HashSet<String>,
+    pub tonemap: String,
+    pub halo: f32,
+    pub halo_scale: f32,
+    pub extinction: f32,
+    pub scint: f32,
+    pub splat_scale: f32,
+    pub contrast: f32,
+    pub bgra: bool,
 }
 
 impl Default for Args {
@@ -470,6 +480,15 @@ impl Default for Args {
             resolve: 1.0,
             shutter_samples: 4.0,
             bloom_w: [0.0, 0.0, 0.3465, 0.069, 0.069, 0.1176, 0.0, 0.066, 0.127],
+            given: std::collections::HashSet::new(),
+            tonemap: "aces".into(),
+            halo: 1.0,
+            halo_scale: 4.5,
+            extinction: 1.0,
+            scint: 0.0,
+            splat_scale: 1.0,
+            contrast: 1.0,
+            bgra: false,
         }
     }
 }
@@ -493,8 +512,20 @@ pub fn parse_args() -> Args {
             }
             raw[*idx].clone()
         };
+        a.given.insert(k.to_string());
         match k {
             "--state" => a.state = next(&mut i),
+            "--tonemap" => a.tonemap = next(&mut i),
+            "--halo" => a.halo = next(&mut i).parse().unwrap(),
+            "--halo-scale" => a.halo_scale = next(&mut i).parse().unwrap(),
+            "--extinction" => a.extinction = next(&mut i).parse().unwrap(),
+            "--scintillation" => a.scint = next(&mut i).parse().unwrap(),
+            "--splat-scale" => a.splat_scale = next(&mut i).parse().unwrap(),
+            "--contrast" => a.contrast = next(&mut i).parse().unwrap(),
+            "--bgra" => a.bgra = next(&mut i).parse::<i32>().unwrap() != 0,
+            "--accum" => {
+                let _ = next(&mut i);
+            }
             "--cut" => a.cut = next(&mut i),
             "--out" => a.out = next(&mut i),
             "--movie" => a.movie = next(&mut i),
@@ -954,4 +985,604 @@ pub fn write_png_from_bgra(path: &str, bgra: &[u8], w: u32, h: u32) {
         rgb[i * 3 + 2] = bgra[i * 4 + 0];
     }
     writer.write_image_data(&rgb).expect("png data");
+}
+
+// ============================================================================
+// drsp1: universal scene protocol
+//
+// one 80-byte primitive per record (src/drsp1/drsp1.h, proofs/lean/drsp1_spec.lean). the c11 kernel
+// validates the stream, seals the pack and holds the reference lattice maps; this module carries the
+// pack to the gpu and builds the per-frame uniform block.
+// ============================================================================
+
+pub const D1_M: u32 = 1_474_560_000;
+pub const D1_HEADER_BYTES: usize = 80;
+pub const D1_RECORD_BYTES: usize = 80;
+pub const D1_SEAL_BYTES: usize = 224;
+pub const D1_SEAL_DOMAIN: u32 = 0x4452_5031; // 'DRP1'
+pub const D1_VERIFIED: i32 = 0;
+pub const D1_ALTERED: i32 = 1;
+pub const D1_NONCONFORMING_PEER: i32 = 2;
+pub const D1_STATE_MISMATCH: i32 = 3;
+pub const D1_STREAM_FILE: &str = "drsp1_primitives.bin";
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct D1Prim {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub a: [f32; 3],
+    pub intensity: f32,
+    pub b: [f32; 3],
+    pub opacity: f32,
+    pub col: [f32; 3],
+    pub tag: u32,
+    pub p0: u32,
+    pub l0: u32,
+    pub dp: u32,
+    pub dl: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct D1U {
+    pub cam_pos: [f32; 4],
+    pub right: [f32; 4],
+    pub up: [f32; 4],
+    pub fwd: [f32; 4],
+    pub a_pos: [f32; 4],
+    pub a_right: [f32; 4],
+    pub a_up: [f32; 4],
+    pub a_fwd: [f32; 4],
+    pub b_pos: [f32; 4],
+    pub b_right: [f32; 4],
+    pub b_up: [f32; 4],
+    pub b_fwd: [f32; 4],
+    pub size: [f32; 4],
+    pub lens: [f32; 4],
+    pub emit: [f32; 4],
+    pub ext: [f32; 4],
+    pub arc: [f32; 4],
+    pub tone: [f32; 4],
+    pub post: [f32; 4],
+    pub bg: [f32; 4],
+    pub frame: u32,
+    pub trail_stride: u32,
+    pub trail_samples: u32,
+    pub arc_samples: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct D1BoundaryPoint {
+    pub pos: [f32; 3],
+    pub p: u32,
+    pub tang: [f32; 3],
+    pub l: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D1Header {
+    pub magic: u32,
+    pub version: u32,
+    pub header_bytes: u32,
+    pub record_bytes: u32,
+    pub lattice_modulus: u32,
+    pub flags: u32,
+    pub count: u64,
+    pub kind_count: [u64; 4],
+    pub trail_samples: u32,
+    pub arc_samples: u32,
+    pub reserved: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<D1Prim>() == D1_RECORD_BYTES);
+const _: () = assert!(std::mem::size_of::<D1U>() == 336);
+const _: () = assert!(std::mem::size_of::<D1Header>() == D1_HEADER_BYTES);
+const _: () = assert!(std::mem::size_of::<D1BoundaryPoint>() == 32);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct D1Span {
+    pub data: *const u8,
+    pub len: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct D1SealKeys {
+    pub k: [u64; 4],
+    pub carrier_key: u32,
+    pub domain: u32,
+    pub key16: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D1SelftestReport {
+    pub checks: u32,
+    pub failures: u32,
+    pub negative_controls_refused: u32,
+    pub reserved: u32,
+    pub parity_digest: u64,
+    pub seal_sha256: [u8; 32],
+}
+
+extern "C" {
+    fn drsp1_addmod(a: u32, b: u32) -> u32;
+    fn drsp1_mulmod(f: u32, d: u32) -> u32;
+    fn drsp1_phase_at(p0: u32, dp: u32, frame: u64) -> u32;
+    fn drsp1_lattice_step(state: *mut u32, prims: *const D1Prim, n: u64, reverse: i32);
+    fn drsp1_lattice_compose(state: *mut u32, prims: *const D1Prim, n: u64, frame: u64);
+    fn drsp1_pack_validate(stream: *const u8, stream_bytes: u64, header_out: *mut D1Header, record_index_out: *mut u64) -> i32;
+    fn drsp1_reason(code: i32) -> *const std::os::raw::c_char;
+    fn drsp1_seal_keys(key16: *const u8, domain: u32, keys: *mut D1SealKeys);
+    fn drsp1_seal_payload_bytes(parts: *const D1Span, n_parts: u32) -> u64;
+    fn drsp1_seal_carrier_count(payload_bytes: u64) -> u64;
+    fn drsp1_seal_terms(keys: *const D1SealKeys, parts: *const D1Span, n_parts: u32, idx_lo: u64, idx_hi: u64, sum: *mut u64);
+    fn drsp1_seal_finish(keys: *const D1SealKeys, epoch: u32, payload_bytes: u64, sum: *const u64, out224: *mut u8);
+    fn drsp1_seal_compare_224(seal: *const u8, seal_bytes: u64, expected224: *const u8) -> i32;
+    fn drsp1_selftest(report: *mut D1SelftestReport) -> i32;
+}
+
+pub fn d1_addmod(a: u32, b: u32) -> u32 {
+    unsafe { drsp1_addmod(a, b) }
+}
+
+pub fn d1_mulmod(f: u32, d: u32) -> u32 {
+    unsafe { drsp1_mulmod(f, d) }
+}
+
+pub fn d1_phase_at(p0: u32, dp: u32, frame: u64) -> u32 {
+    unsafe { drsp1_phase_at(p0, dp, frame) }
+}
+
+pub fn d1_selftest() -> (i32, D1SelftestReport) {
+    let mut rep = D1SelftestReport::default();
+    let failures = unsafe { drsp1_selftest(&mut rep) };
+    (failures, rep)
+}
+
+/// one frame forward or backward on the 2n state words, on the c11 kernel.
+pub fn d1_step_host(state: &mut [u32], prims: &[D1Prim], reverse: bool) {
+    assert_eq!(state.len(), prims.len() * 2);
+    unsafe { drsp1_lattice_step(state.as_mut_ptr(), prims.as_ptr(), prims.len() as u64, reverse as i32) }
+}
+
+/// the direct o(1) map of every primitive to one frame, on the c11 kernel.
+pub fn d1_compose_host(prims: &[D1Prim], frame: u64) -> Vec<u32> {
+    let mut out = vec![0u32; prims.len() * 2];
+    unsafe { drsp1_lattice_compose(out.as_mut_ptr(), prims.as_ptr(), prims.len() as u64, frame) }
+    out
+}
+
+pub fn d1_status_name(status: i32) -> &'static str {
+    match status {
+        D1_VERIFIED => "verified",
+        D1_ALTERED => "altered",
+        D1_NONCONFORMING_PEER => "nonconforming_peer",
+        _ => "state_mismatch",
+    }
+}
+
+/// validates one primitive stream: header, kind segments, lattice words below m, finite floats.
+pub fn d1_validate(stream: &[u8]) -> Result<D1Header, String> {
+    let mut hdr = D1Header::default();
+    let mut at = 0u64;
+    let rc = unsafe { drsp1_pack_validate(stream.as_ptr(), stream.len() as u64, &mut hdr, &mut at) };
+    if rc == 0 {
+        return Ok(hdr);
+    }
+    let reason = unsafe { std::ffi::CStr::from_ptr(drsp1_reason(rc)) }.to_string_lossy().into_owned();
+    Err(reason)
+}
+
+struct SealJob {
+    keys: D1SealKeys,
+    parts: [D1Span; 2],
+}
+// the spans point into buffers that outlive the scoped threads below
+unsafe impl Sync for SealJob {}
+
+/// the 224-byte imp-9 seal of (consts.json, drsp1_primitives.bin). the carrier terms of the c11 kernel add
+/// in any order, so the ranges run across the cores.
+pub fn d1_seal_expected(consts: &[u8], stream: &[u8]) -> [u8; D1_SEAL_BYTES] {
+    let key = DEFAULT_SCENE_SEAL_KEY;
+    let mut job = SealJob {
+        keys: D1SealKeys { k: [0; 4], carrier_key: 0, domain: 0, key16: [0; 16] },
+        parts: [
+            D1Span { data: consts.as_ptr(), len: consts.len() as u64 },
+            D1Span { data: stream.as_ptr(), len: stream.len() as u64 },
+        ],
+    };
+    unsafe { drsp1_seal_keys(key.as_ptr(), D1_SEAL_DOMAIN, &mut job.keys) };
+    let nbytes = unsafe { drsp1_seal_payload_bytes(job.parts.as_ptr(), 2) };
+    let count = unsafe { drsp1_seal_carrier_count(nbytes) };
+    let chunks = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(1) as u64 * 4;
+    let job_ref = &job;
+    let mut sum = [0u64; 2];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..chunks)
+            .map(|i| {
+                scope.spawn(move || {
+                    let mut s = [0u64; 2];
+                    unsafe {
+                        drsp1_seal_terms(&job_ref.keys, job_ref.parts.as_ptr(), 2, count * i / chunks, count * (i + 1) / chunks, s.as_mut_ptr())
+                    };
+                    s
+                })
+            })
+            .collect();
+        for h in handles {
+            let s = h.join().expect("seal range");
+            sum[0] = sum[0].wrapping_add(s[0]);
+            sum[1] = sum[1].wrapping_add(s[1]);
+        }
+    });
+    let mut out = [0u8; D1_SEAL_BYTES];
+    unsafe { drsp1_seal_finish(&job.keys, 1, nbytes, sum.as_ptr(), out.as_mut_ptr()) };
+    out
+}
+
+/// seal_check of the lean spec: an absent seal is a state_mismatch, any other length a nonconforming_peer,
+/// and a 224-byte seal is verified exactly when it equals the recomputed seal.
+pub fn d1_seal_status(consts: &[u8], stream: &[u8], seal: Option<&[u8]>) -> i32 {
+    let expected = d1_seal_expected(consts, stream);
+    match seal {
+        None => D1_STATE_MISMATCH,
+        Some(s) => unsafe { drsp1_seal_compare_224(s.as_ptr(), s.len() as u64, expected.as_ptr()) },
+    }
+}
+
+/// scene protocol named by consts.json; a pack without the key is the legacy loop.
+pub fn scene_protocol(state_dir: &str) -> String {
+    let raw = std::fs::read_to_string(format!("{}/consts.json", state_dir)).expect("failed to read consts.json");
+    let j: serde_json::Value = serde_json::from_str(&raw).expect("failed to parse consts.json");
+    match j.get("protocol") {
+        None => "aquarius-legacy".to_string(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => "nonconforming".to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct D1Look {
+    pub exposure: f64,
+    pub slope: f64,
+    pub saturation: f64,
+    pub vignette: f64,
+    pub bloom: f64,
+    pub bloom_thr: f64,
+    pub pixel_sigma: f64,
+    pub kernel_cap: f64,
+    pub halo_scale: f64,
+    pub halo_gain: f64,
+    pub extinction: f64,
+    pub scint: f64,
+    pub arc_turns: f64,
+    pub arc_floor: f64,
+    pub arc_pulse: f64,
+    pub shutter: f64,
+    pub lens: f64,
+    pub agx: bool,
+    pub agx_contrast: f64,
+    pub bg: [f64; 3],
+    pub lobes: Vec<(f64, f64)>,
+}
+
+impl Default for D1Look {
+    fn default() -> Self {
+        Self {
+            exposure: 1.0,
+            slope: 0.88,
+            saturation: 1.0,
+            vignette: 0.22,
+            bloom: 0.10,
+            bloom_thr: -1.0,
+            pixel_sigma: 0.5,
+            kernel_cap: 96.0,
+            halo_scale: 4.5,
+            halo_gain: 1.0,
+            extinction: 1.0,
+            scint: 0.0,
+            arc_turns: 3.0,
+            arc_floor: 0.35,
+            arc_pulse: 0.07,
+            shutter: 0.25,
+            lens: 1.0,
+            agx: false,
+            agx_contrast: 1.0,
+            bg: [0.0; 3],
+            lobes: Vec::new(),
+        }
+    }
+}
+
+pub struct D1Pack {
+    pub consts: Vec<u8>,
+    pub stream: Vec<u8>,
+    pub seal: Vec<u8>,
+    pub prims: Vec<D1Prim>,
+    pub hdr: D1Header,
+    pub first: [u64; 4],
+    pub cams: Vec<Camera>,
+    pub trail_stride: u32,
+    pub clip: (f64, f64),
+    pub look: D1Look,
+    pub any_opacity: bool,
+    pub seal_sha: String,
+    pub stream_sha: String,
+    pub seal_ms: f64,
+}
+
+/// loads and admits a drsp1 pack: stream validation, then the seal. the error is (status, reason).
+pub fn d1_load(state_dir: &str, cut: &str) -> Result<D1Pack, (String, String)> {
+    let refuse = |status: &str, reason: &str| (status.to_string(), reason.to_string());
+    let consts = std::fs::read(format!("{}/consts.json", state_dir)).map_err(|_| refuse("state_mismatch", "consts.json is absent"))?;
+    let stream = std::fs::read(format!("{}/{}", state_dir, D1_STREAM_FILE))
+        .map_err(|_| refuse("state_mismatch", "drsp1_primitives.bin is absent"))?;
+    let hdr = d1_validate(&stream).map_err(|reason| refuse("nonconforming_peer", &reason))?;
+    let seal = std::fs::read(format!("{}/seal224.bin", state_dir)).ok();
+    let t0 = std::time::Instant::now();
+    let status = d1_seal_status(&consts, &stream, seal.as_deref());
+    let seal_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if status != D1_VERIFIED {
+        return Err(refuse(d1_status_name(status), "224-byte imp-9 scene seal"));
+    }
+    let seal = seal.unwrap_or_default();
+    let prims: Vec<D1Prim> = stream[D1_HEADER_BYTES..]
+        .chunks_exact(D1_RECORD_BYTES)
+        .map(|ch| bytemuck::pod_read_unaligned(ch))
+        .collect();
+    let mut first = [0u64; 4];
+    let mut run = 0u64;
+    for k in 0..4 {
+        first[k] = run;
+        run += hdr.kind_count[k];
+    }
+    let j: serde_json::Value =
+        serde_json::from_slice(&consts).map_err(|_| refuse("nonconforming_peer", "consts.json"))?;
+    if j.get("lattice_modulus").and_then(|v| v.as_u64()) != Some(D1_M as u64) {
+        return Err(refuse("nonconforming_peer", "lattice modulus in consts.json"));
+    }
+    if j.get("n_primitives").and_then(|v| v.as_u64()) != Some(hdr.count) {
+        return Err(refuse("state_mismatch", "n_primitives differs from the stream header"));
+    }
+    let trail_stride = j.get("trail_stride").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+    let mut clip = (0.02, 400.0);
+    if let Some(c) = j.get("clip").and_then(|v| v.as_array()) {
+        if c.len() == 2 {
+            clip = (c[0].as_f64().unwrap_or(0.02), c[1].as_f64().unwrap_or(400.0));
+        }
+    }
+    let mut look = D1Look::default();
+    if let Some(lk) = j.get("look") {
+        let num = |key: &str, dflt: f64| lk.get(key).and_then(|v| v.as_f64()).unwrap_or(dflt);
+        look.exposure = num("exposure", look.exposure);
+        look.slope = num("slope", look.slope);
+        look.saturation = num("saturation", look.saturation);
+        look.vignette = num("vignette", look.vignette);
+        look.bloom = num("bloom", look.bloom);
+        look.bloom_thr = num("bloom_threshold", look.bloom_thr);
+        look.pixel_sigma = num("pixel_sigma", look.pixel_sigma);
+        look.kernel_cap = num("kernel_cap", look.kernel_cap);
+        look.halo_scale = num("halo_scale", look.halo_scale);
+        look.halo_gain = num("halo_gain", look.halo_gain);
+        look.extinction = num("extinction", look.extinction);
+        look.scint = num("scintillation", look.scint);
+        look.arc_turns = num("arc_turns", look.arc_turns);
+        look.arc_floor = num("arc_floor", look.arc_floor);
+        look.shutter = num("shutter", look.shutter);
+        look.lens = num("lens", look.lens);
+        look.arc_pulse = num("arc_pulse", look.arc_pulse);
+        look.agx_contrast = num("agx_contrast", look.agx_contrast);
+        look.agx = lk.get("tonemap").and_then(|v| v.as_str()) == Some("agx");
+        if let Some(bg) = lk.get("background").and_then(|v| v.as_array()) {
+            if bg.len() == 3 {
+                for i in 0..3 {
+                    look.bg[i] = bg[i].as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        if let Some(lobes) = lk.get("bloom_lobes").and_then(|v| v.as_array()) {
+            for lb in lobes {
+                if let Some(p) = lb.as_array() {
+                    if p.len() == 2 {
+                        look.lobes.push((p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0)));
+                    }
+                }
+            }
+        }
+    }
+    if look.lobes.is_empty() {
+        look.lobes = vec![(0.002, 0.34), (0.006, 0.26), (0.018, 0.20), (0.055, 0.13), (0.16, 0.07)];
+    }
+    let cam_bytes = std::fs::read(format!("{}/camera_{}.bin", state_dir, cut))
+        .map_err(|_| refuse("state_mismatch", "camera track of the requested cut is absent"))?;
+    let cams: Vec<Camera> = cam_bytes.chunks_exact(std::mem::size_of::<Camera>()).map(|ch| bytemuck::pod_read_unaligned(ch)).collect();
+    if cams.is_empty() {
+        return Err(refuse("nonconforming_peer", "camera track holds zero records"));
+    }
+    if prims.is_empty() {
+        return Err(refuse("state_mismatch", "the stream holds zero primitives"));
+    }
+    let any_opacity = prims.iter().any(|p| p.opacity > 0.0);
+    Ok(D1Pack {
+        seal_sha: sha256_hex(&seal),
+        stream_sha: sha256_hex(&stream),
+        consts,
+        stream,
+        seal,
+        prims,
+        hdr,
+        first,
+        cams,
+        trail_stride,
+        clip,
+        look,
+        any_opacity,
+        seal_ms,
+    })
+}
+
+/// look of the frame: the sealed look of the pack, with every flag given on the command line taking its place.
+pub fn d1_look(pack: &D1Pack, a: &Args) -> D1Look {
+    let mut l = pack.look.clone();
+    let has = |k: &str| a.given.contains(k);
+    if has("--exposure") { l.exposure = a.exposure as f64; }
+    if has("--slope") { l.slope = a.slope as f64; }
+    if has("--sat") { l.saturation = a.sat as f64; }
+    if has("--vignette") { l.vignette = a.vignette as f64; }
+    if has("--bloom") { l.bloom = a.bloom as f64; }
+    if has("--bloom-thr") { l.bloom_thr = a.bloom_thr as f64; }
+    if has("--soft") { l.pixel_sigma = a.soft as f64; }
+    if has("--kernel-cap") { l.kernel_cap = a.kernel_cap as f64; }
+    if has("--shutter") { l.shutter = a.shutter as f64; }
+    if has("--lens") { l.lens = a.lens_on as f64; }
+    if has("--halo") { l.halo_gain = a.halo as f64; }
+    if has("--halo-scale") { l.halo_scale = a.halo_scale as f64; }
+    if has("--extinction") { l.extinction = a.extinction as f64; }
+    if has("--scintillation") { l.scint = a.scint as f64; }
+    if has("--tonemap") { l.agx = a.tonemap == "agx"; }
+    if has("--contrast") { l.agx_contrast = a.contrast as f64; }
+    l
+}
+
+/// one uniform block: the camera of frame f (and its shutter neighbours) at a target of w x h pixels.
+/// ext_mode: 0 without absorbers, 1 emission pass over the moments, 2 the extinction pass.
+pub fn d1_fill(pack: &D1Pack, l: &D1Look, a: &Args, f: usize, w: u32, h: u32, ext_mode: f32) -> D1U {
+    let n_cam = pack.cams.len() as i64;
+    let cam_at = |i: i64| -> &Camera { &pack.cams[i.clamp(0, n_cam - 1) as usize] };
+    let cam = cam_at(f as i64);
+    let thx = (cam.fbw * 0.5) / cam.lens;
+    let thy = thx * h as f64 / w as f64;
+    let px_unit = w as f64 / (2.0 * thx);
+    let pack4 = |c: &Camera| -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+        (
+            [c.pos[0] as f32, c.pos[1] as f32, c.pos[2] as f32, 0.0],
+            [c.right[0] as f32, c.right[1] as f32, c.right[2] as f32, (1.0 / thx) as f32],
+            [c.up[0] as f32, c.up[1] as f32, c.up[2] as f32, (1.0 / thy) as f32],
+            [c.fwd[0] as f32, c.fwd[1] as f32, c.fwd[2] as f32, px_unit as f32],
+        )
+    };
+    let mix = |o: &Camera, hf: f64| -> Camera {
+        let mut m = *cam;
+        let (mut lf, mut lr, mut lu) = (0.0, 0.0, 0.0);
+        for i in 0..3 {
+            m.pos[i] = cam.pos[i] + hf * (o.pos[i] - cam.pos[i]);
+            m.fwd[i] = cam.fwd[i] + hf * (o.fwd[i] - cam.fwd[i]);
+            lf += m.fwd[i] * m.fwd[i];
+            m.right[i] = cam.right[i] + hf * (o.right[i] - cam.right[i]);
+            lr += m.right[i] * m.right[i];
+            m.up[i] = cam.up[i] + hf * (o.up[i] - cam.up[i]);
+            lu += m.up[i] * m.up[i];
+        }
+        for i in 0..3 {
+            m.fwd[i] /= lf.sqrt();
+            m.right[i] /= lr.sqrt();
+            m.up[i] /= lu.sqrt();
+        }
+        m
+    };
+    let (cam_pos, right, up, fwd) = pack4(cam);
+    let (a_pos, a_right, a_up, a_fwd) = pack4(&mix(cam_at(f as i64 - 1), 0.5 * l.shutter));
+    let (b_pos, b_right, b_up, b_fwd) = pack4(&mix(cam_at(f as i64 + 1), 0.5 * l.shutter));
+    let fm = cam.lens / 1000.0;
+    let mut coc = 0.0;
+    if l.lens > 0.0 && cam.fstop > 0.0 && cam.focus > fm {
+        coc = l.lens * a.lens_scale as f64 * fm * fm / (cam.fstop * (cam.focus - fm)) / (cam.fbw / 1000.0) * w as f64;
+    }
+    D1U {
+        cam_pos,
+        right,
+        up,
+        fwd,
+        a_pos,
+        a_right,
+        a_up,
+        a_fwd,
+        b_pos,
+        b_right,
+        b_up,
+        b_fwd,
+        size: [w as f32, h as f32, pack.clip.0 as f32, pack.clip.1 as f32],
+        lens: [coc as f32, cam.focus as f32, l.pixel_sigma as f32, l.kernel_cap as f32],
+        emit: [if a.given.contains("--gain") { a.gain } else { 1.0 }, l.halo_scale as f32, l.halo_gain as f32, l.scint as f32],
+        ext: [l.extinction as f32, (1.0 / (2.5 * cam.focus.max(1e-6))) as f32, 0.03, ext_mode],
+        arc: [l.arc_turns as f32, l.arc_floor as f32, l.arc_pulse as f32, l.shutter as f32],
+        tone: [l.exposure as f32, l.slope as f32, l.saturation as f32, l.vignette as f32],
+        post: [
+            l.bloom as f32,
+            l.bloom_thr as f32,
+            if l.agx { l.agx_contrast.max(1e-3) as f32 } else { 0.0 },
+            if a.given.contains("--grain") { a.grain } else { 1.0 / 255.0 },
+        ],
+        bg: [l.bg[0] as f32, l.bg[1] as f32, l.bg[2] as f32, a.splat_scale],
+        frame: (f as u64 % D1_M as u64) as u32,
+        trail_stride: pack.trail_stride,
+        trail_samples: pack.hdr.trail_samples,
+        arc_samples: pack.hdr.arc_samples,
+    }
+}
+
+/// bloom pyramid depth and per-level weights. the lobes are radii in units of the picture height, so the
+/// same look holds at every size: each lobe's weight is shared between the two levels that bracket it.
+pub fn d1_bloom_weights(l: &D1Look, w: u32, h: u32) -> Vec<f32> {
+    let nb = (((w.min(h) as f64).log2().floor() as i64) - 2).clamp(3, 12) as usize;
+    let mut out = vec![0.0f32; nb];
+    for &(radius, weight) in &l.lobes {
+        let li = ((radius * h as f64 / 1.2).max(1e-6).log2() - 1.0).clamp(0.0, (nb - 1) as f64);
+        let i0 = li.floor() as usize;
+        let fr = li - i0 as f64;
+        out[i0] += (weight * (1.0 - fr)) as f32;
+        if i0 + 1 < nb {
+            out[i0 + 1] += (weight * fr) as f32;
+        } else {
+            out[i0] += (weight * fr) as f32;
+        }
+    }
+    out
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct D1Stats {
+    pub black: f64,
+    pub white: f64,
+    pub saturated: f64,
+    pub mean_luma: f64,
+    pub p50: f64,
+    pub p99: f64,
+}
+
+/// picture statistics of the 8-bit frame: share of near-black pixels, of blown-out pixels, and the luma spread.
+pub fn d1_stats(bgra: &[u8]) -> D1Stats {
+    let pixels = bgra.len() / 4;
+    let (mut black, mut white, mut sat) = (0usize, 0usize, 0usize);
+    let mut hist = [0usize; 256];
+    let mut sum = 0.0f64;
+    for px in bgra.chunks_exact(4) {
+        let (b, g, r) = (px[0] as u32, px[1] as u32, px[2] as u32);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let y = (54 * r + 183 * g + 19 * b + 128) >> 8;
+        black += (mx <= 3) as usize;
+        white += (mn >= 250) as usize;
+        sat += (mx == 255) as usize;
+        hist[y as usize] += 1;
+        sum += y as f64;
+    }
+    let pct = |q: f64| -> f64 {
+        let lim = (q * pixels as f64) as usize;
+        let mut acc = 0usize;
+        for (v, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc > lim {
+                return v as f64 / 255.0;
+            }
+        }
+        1.0
+    };
+    let n = pixels.max(1) as f64;
+    D1Stats { black: black as f64 / n, white: white as f64 / n, saturated: sat as f64 / n, mean_luma: sum / n / 255.0, p50: pct(0.50), p99: pct(0.99) }
 }

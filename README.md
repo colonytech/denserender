@@ -10,13 +10,16 @@
 
 `denserender` holds every particle and trajectory coordinate directly on a bijective integer phase lattice (`z_m x z_m`, `m = 22,500 x 2^16 = 1,474,560,000 = 2^18 * 3^2 * 5^4`), evolves state through exact zero-erasure modular additions with `o(1)` algebraic frame composition, and evaluates closed-form ribbon coverage, open-shutter motion convolution, analytic glass shells, optical depth-of-field layering, bloom, and film response in a single gpu boundary pass at arbitrary output dimensions (`--size WxH`).
 
+the engines run two scene protocols on that lattice. [`drsp1`](docs/drsp1.md) is the universal scene protocol: a sealed stream of 80-byte primitives (`point_splat`, `phase_ribbon`, `filament_arc`, `analytic_orb`) of any count, which carries point clouds, harmonic ribbons, filaments and analytic video with zero scene geometry compiled into the kernels. `aquarius-legacy` is the twelve-vessel loop pack bundled in [aquarius-loop](scenes/aquarius-loop/).
+
 the five files in [aquarius-loop](scenes/aquarius-loop/) total **5,258,005 bytes**. the pack includes both camera paths. one cut draws 1,800 frames at 3840 × 2160. at four bytes per pixel, that gives 59,719,680,000 bytes of raw video, **11,358×** the size of the pack. on apple m6, metal rendered a 7680 × 4320 frame in 183.7 ms of gpu time.
 
 ## backends & platform support
 
 - **apple silicon metal (`engines/metal/denserender_metal.mm`):** native objective-c++ metal compute and render pipeline coupled directly to hardware videotoolbox hevc/h.264 encoding (built strictly on macos system frameworks).
 - **cross-platform rust / `wgpu` (`engines/wgpu/`):** native vulkan, metal, and directx 12 engine with multi-frame-in-flight gpu scheduling, on-gpu bt.709 nv12 conversion (`12.44 mb/frame` at `3840x2160`), and direct `ffmpeg` nvenc / hardware encoder streaming across linux, windows, and macos.
-- **universal scene pack compiler (`src/scene_builder.py`):** compiles custom declarative json specs or procedural presets (`torus-lattice`, `ribbon-halo`, `smoke-fast`) into binary softspace state packs (`consts.json`, `particles.bin`, `tables.bin`, `camera_<cut>.bin`) for arbitrary particle counts, winding numbers, oklab palettes, focal/aperture curves, and resolutions.
+- **universal scene pack compiler (`src/scene_builder.py`):** compiles declarative json specs, external point-cloud and filament files (`--points`), and procedural presets into sealed scene packs. `drsp1` presets: `galaxy-cloud`, `harmonic-knot`, `lattice-crystal`. `aquarius-legacy` presets: `torus-lattice`, `ribbon-halo`, `smoke-fast`.
+- **c11 protocol kernel (`src/drsp1/drsp1_core.c`):** the lattice maps, stream validation and 224-byte imp-9 scene seal of `drsp1`, linked by both engines and specified in lean (`proofs/lean/drsp1_spec.lean`).
 
 ## quickstart
 
@@ -64,6 +67,22 @@ denserender scene build --preset torus-lattice --particles 48000 --frames 300 --
 denserender frames --state out/my-scene --frames 0,60,120 --size 1920x1080 --out out/my-frames
 ```
 
+## drsp1 universal scene protocol
+
+compile a `drsp1` pack from a preset, a json spec or external data, check its reversible gates, and render it on either backend at any size:
+
+```sh
+denserender scene build --protocol drsp1 --preset harmonic-knot --out out/knot
+denserender scene build --protocol drsp1 --points cloud.bin --points-format xyzsrgbi --out out/cloud
+denserender gates --state out/knot
+denserender --backend metal frames --state out/knot --frames 0,36 --size 7680x4320 --out out/knot-frames
+denserender --backend wgpu frames --state out/knot --frames 0 --size 1920x1080 --out out/knot-frames
+```
+
+on apple m6, one `drsp1` pack of 2,281,843 primitives (eight galaxies compiled from 105 c11 capsule ports around a pulsar and a fourier-ring disc) draws a 7680 × 4320 frame in 27.3 to 28.0 ms of gpu time on metal and 24.8 to 24.9 ms on wgpu, and a 15360 × 8640 frame in 343.3 ms. both backends reverse all 1,800 steps of its 4,561,910 state words with zero residual and reach the same state digest, and their 1920 × 1080 frames agree within 2 / 255 at every sampled pixel.
+
+[docs/drsp1.md](docs/drsp1.md) specifies the wire format, the four primitive kinds, the sealed admission rule and the theorems. the [apple m6 receipt](receipts/drsp1-apple-m6-receipt.json) records the gates, frame digests and timings of that pack.
+
 ## measured reference performance
 
 all measurements below correspond to the `1,800`-frame `60 s` reference cut (`133,941` trails / `1,473,351` points per frame, `0.994` linear-luminance correlation against the 16-sample unreal engine 5.8.4 reference):
@@ -81,7 +100,17 @@ the [apple m1 run](receipts/DENSERENDER-E2E-RECEIPT.json) used two paths to the 
 
 ## scene pack layout
 
-any directory containing the following four binary/json artifacts executes directly in `denserender`:
+a `drsp1` pack executes directly in `denserender` on both engines:
+
+```text
+scene_dir/
+├── consts.json            # "protocol": "drsp1", counts, clip planes, the sealed look
+├── drsp1_primitives.bin   # one 80-byte header, then n x 80-byte primitive records grouped by kind
+├── camera_<cut>.bin       # (f + 1) x 20 float64 camera, lens, filmback, f-stop, and focus records
+└── seal224.bin            # 224-byte imp-9 seal of consts.json and drsp1_primitives.bin
+```
+
+an `aquarius-legacy` pack holds the twelve-vessel loop:
 
 ```text
 scene_dir/

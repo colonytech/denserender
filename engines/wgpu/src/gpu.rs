@@ -251,7 +251,8 @@ impl GpuCtx {
         ))
         .expect("request_device failed");
 
-        let wgsl_src = include_str!("shaders.wgsl");
+        // the aquarius-legacy module is the text of shaders.wgsl ahead of the drsp1 marker
+        let wgsl_src = include_str!("shaders.wgsl").split_once(D1_WGSL_MARKER).expect("drsp1 module marker").0;
         let spec_sha = sha256_hex(wgsl_src.as_bytes());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("softspace_shaders"),
@@ -971,5 +972,453 @@ impl GpuCtx {
 
         self.queue.submit(Some(enc.finish()));
         pack.lens_state
+    }
+}
+
+// ============================================================================
+// drsp1: universal scene protocol on wgpu
+//
+// the stream is one storage buffer; each kind segment is one instanced draw whose instance index is the
+// record index. light adds in a float target in any order; absorbers leave depth moments in a quarter-size
+// target that every emitter reads in its vertex stage.
+// ============================================================================
+
+/// marker line inside shaders.wgsl: the text before it is the aquarius-legacy module, the text after it the drsp1 module
+pub const D1_WGSL_MARKER: &str = "// ==== drsp1 module ====";
+
+pub fn d1_wgsl() -> &'static str {
+    include_str!("shaders.wgsl").split_once(D1_WGSL_MARKER).expect("drsp1 module marker").1
+}
+
+pub struct D1Gpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub adapter_name: String,
+    pub backend_name: String,
+    pub has_timestamps: bool,
+    pub timestamp_period_ns: f32,
+    pub spec_sha: String,
+    pub compile_s: f64,
+    pub prim_buf: wgpu::Buffer,
+    pub first: [u32; 4],
+    pub kind_count: [u32; 4],
+    pub trail_verts: u32,
+    pub arc_verts: u32,
+    pub adv_pipe: wgpu::ComputePipeline,
+    pub cmp_pipe: wgpu::ComputePipeline,
+    pub bnd_pipe: wgpu::ComputePipeline,
+    pub point_pipe: wgpu::RenderPipeline,
+    pub curve_pipe: wgpu::RenderPipeline,
+    pub point_ext_pipe: wgpu::RenderPipeline,
+    pub curve_ext_pipe: wgpu::RenderPipeline,
+    pub bright_pipe: wgpu::RenderPipeline,
+    pub down_pipe: wgpu::RenderPipeline,
+    pub up_pipe: wgpu::RenderPipeline,
+    pub tone_pipe: wgpu::RenderPipeline,
+    pub samp: wgpu::Sampler,
+}
+
+pub struct D1Slot {
+    pub w: u32,
+    pub h: u32,
+    pub mw: u32,
+    pub mh: u32,
+    pub ext_on: bool,
+    pub bloom_w: Vec<f32>,
+    pub u_buf: wgpu::Buffer,
+    pub u_ext_buf: wgpu::Buffer,
+    pub acc_view: wgpu::TextureView,
+    pub mom_view: wgpu::TextureView,
+    pub bl_views: Vec<wgpu::TextureView>,
+    pub ldr_tex: wgpu::Texture,
+    pub ldr_view: wgpu::TextureView,
+    pub readback_buf: wgpu::Buffer,
+    pub bgra_padded_bpr: u32,
+    pub point_bg: wgpu::BindGroup,
+    pub curve_bg: wgpu::BindGroup,
+    pub point_ext_bg: wgpu::BindGroup,
+    pub curve_ext_bg: wgpu::BindGroup,
+    pub bright_bg: wgpu::BindGroup,
+    pub down_bgs: Vec<wgpu::BindGroup>,
+    pub up_bgs: Vec<wgpu::BindGroup>,
+    pub tone_bg: wgpu::BindGroup,
+    pub ts_query_set: Option<wgpu::QuerySet>,
+    pub ts_resolve_buf: Option<wgpu::Buffer>,
+    pub ts_readback_buf: Option<wgpu::Buffer>,
+}
+
+fn d1_blend(mode: u32) -> Option<wgpu::BlendState> {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+    match mode {
+        // additive: light adds, in any order
+        1 => Some(BlendState {
+            color: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+            alpha: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+        }),
+        // weighted accumulate: dst * constant + src
+        2 => Some(BlendState {
+            color: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::Constant, operation: BlendOperation::Add },
+            alpha: BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+        }),
+        _ => None,
+    }
+}
+
+impl D1Gpu {
+    pub fn init(pack: &D1Pack) -> Self {
+        let t0 = std::time::Instant::now();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .expect("no Vulkan/Metal GPU adapter found");
+        let info = adapter.get_info();
+        let has_ts = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let mut req_feat = wgpu::Features::empty();
+        if has_ts {
+            req_feat |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("denserender_drsp1"),
+                required_features: req_feat,
+                required_limits: adapter.limits(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .expect("request_device failed");
+
+        let wgsl_src = d1_wgsl();
+        let spec_sha = sha256_hex(wgsl_src.as_bytes());
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("drsp1_shaders"),
+            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
+        });
+        let make_cp = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let make_rp = |vs: &str, fs: &str, fmt: wgpu::TextureFormat, blend: u32, topo: wgpu::PrimitiveTopology| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: None,
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: d1_blend(blend), write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: topo,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let hdr = wgpu::TextureFormat::Rgba16Float;
+        let ldr = wgpu::TextureFormat::Bgra8Unorm;
+        let tri = wgpu::PrimitiveTopology::TriangleList;
+        let strip = wgpu::PrimitiveTopology::TriangleStrip;
+        let adv_pipe = make_cp("d1_advance");
+        let cmp_pipe = make_cp("d1_compose");
+        let bnd_pipe = make_cp("d1_boundary");
+        let point_pipe = make_rp("d1_point_vs", "d1_point_fs", hdr, 1, strip);
+        let curve_pipe = make_rp("d1_curve_vs", "d1_curve_fs", hdr, 1, strip);
+        let point_ext_pipe = make_rp("d1_point_vs", "d1_point_ext_fs", hdr, 1, strip);
+        let curve_ext_pipe = make_rp("d1_curve_vs", "d1_curve_ext_fs", hdr, 1, strip);
+        let bright_pipe = make_rp("d1_fs_vs", "d1_bright_fs", hdr, 0, tri);
+        let down_pipe = make_rp("d1_fs_vs", "d1_down_fs", hdr, 0, tri);
+        let up_pipe = make_rp("d1_fs_vs", "d1_up_fs", hdr, 2, tri);
+        let tone_pipe = make_rp("d1_fs_vs", "d1_tone_fs", ldr, 0, tri);
+        let samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let prim_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("drsp1_primitives"),
+            contents: cast_slice(&pack.prims),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let ts_period = queue.get_timestamp_period();
+        Self {
+            device,
+            queue,
+            adapter_name: info.name,
+            backend_name: format!("{:?}", info.backend),
+            has_timestamps: has_ts,
+            timestamp_period_ns: ts_period,
+            spec_sha,
+            compile_s: t0.elapsed().as_secs_f64(),
+            prim_buf,
+            first: [pack.first[0] as u32, pack.first[1] as u32, pack.first[2] as u32, pack.first[3] as u32],
+            kind_count: [
+                pack.hdr.kind_count[0] as u32,
+                pack.hdr.kind_count[1] as u32,
+                pack.hdr.kind_count[2] as u32,
+                pack.hdr.kind_count[3] as u32,
+            ],
+            trail_verts: 2 * pack.hdr.trail_samples,
+            arc_verts: 2 * pack.hdr.arc_samples,
+            adv_pipe,
+            cmp_pipe,
+            bnd_pipe,
+            point_pipe,
+            curve_pipe,
+            point_ext_pipe,
+            curve_ext_pipe,
+            bright_pipe,
+            down_pipe,
+            up_pipe,
+            tone_pipe,
+            samp,
+        }
+    }
+
+    pub fn make_slot(&self, w: u32, h: u32, ext_on: bool, bloom_w: Vec<f32>) -> D1Slot {
+        let mk_buf = |size: u64, usage: wgpu::BufferUsages| {
+            self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
+        };
+        let hdr = wgpu::TextureFormat::Rgba16Float;
+        let (mw, mh) = ((w / 4).max(1), (h / 4).max(1));
+        let u_sz = std::mem::size_of::<D1U>() as u64;
+        let u_buf = mk_buf(u_sz, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let u_ext_buf = mk_buf(u_sz, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let (_, acc_view) = make_tex(&self.device, w, h, hdr, false);
+        let (_, mom_view) = make_tex(&self.device, mw, mh, hdr, false);
+        let (_, rest_view) = make_tex(&self.device, 1, 1, hdr, false);
+        let nb = bloom_w.len();
+        let mut bl_views = Vec::with_capacity(nb);
+        for i in 0..nb {
+            let (_, v) = make_tex(&self.device, (w >> (i + 1)).max(1), (h >> (i + 1)).max(1), hdr, false);
+            bl_views.push(v);
+        }
+        let (ldr_tex, ldr_view) = make_tex(&self.device, w, h, wgpu::TextureFormat::Bgra8Unorm, true);
+        let bgra_padded_bpr = ((w * 4 + 255) / 256) * 256;
+        let readback_buf = mk_buf(bgra_padded_bpr as u64 * h as u64, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+
+        let scene_bg = |pipe: &wgpu::RenderPipeline, ub: &wgpu::Buffer, mom: &wgpu::TextureView| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.prim_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: ub.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mom) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.samp) },
+                ],
+            })
+        };
+        // the emission pass reads the moments of the extinction pass; the extinction pass reads the resting texel
+        let seen = if ext_on { &mom_view } else { &rest_view };
+        let point_bg = scene_bg(&self.point_pipe, &u_buf, seen);
+        let curve_bg = scene_bg(&self.curve_pipe, &u_buf, seen);
+        let point_ext_bg = scene_bg(&self.point_ext_pipe, &u_ext_buf, &rest_view);
+        let curve_ext_bg = scene_bg(&self.curve_ext_pipe, &u_ext_buf, &rest_view);
+
+        let bright_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bright_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&acc_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        let mut down_bgs = Vec::new();
+        let mut up_bgs = Vec::new();
+        for i in 1..nb {
+            down_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.down_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.samp) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bl_views[i - 1]) },
+                ],
+            }));
+            // the coarsest level enters with its own weight; every other level is weighted as the destination
+            let src_w = if i == nb - 1 { bloom_w[nb - 1] } else { 1.0 };
+            let kbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("d1_k"),
+                contents: cast_slice(&[src_w, 0.0f32, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            up_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.up_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.samp) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bl_views[i]) },
+                    wgpu::BindGroupEntry { binding: 5, resource: kbuf.as_entire_binding() },
+                ],
+            }));
+        }
+        let tone_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.tone_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.samp) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&acc_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bl_views[0]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(seen) },
+                wgpu::BindGroupEntry { binding: 4, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        let (ts_query_set, ts_resolve_buf, ts_readback_buf) = if self.has_timestamps {
+            let qs = self.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 });
+            let rbuf = mk_buf(16, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+            let sbuf = mk_buf(16, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+            (Some(qs), Some(rbuf), Some(sbuf))
+        } else {
+            (None, None, None)
+        };
+        D1Slot {
+            w, h, mw, mh, ext_on, bloom_w, u_buf, u_ext_buf, acc_view, mom_view, bl_views, ldr_tex, ldr_view, readback_buf,
+            bgra_padded_bpr, point_bg, curve_bg, point_ext_bg, curve_ext_bg, bright_bg, down_bgs, up_bgs, tone_bg,
+            ts_query_set, ts_resolve_buf, ts_readback_buf,
+        }
+    }
+
+    // the four kind segments of the stream, each one instanced draw; the instance index is the record index
+    fn draw_scene<'a>(&'a self, rp: &mut wgpu::RenderPass<'a>, pp: &'a wgpu::RenderPipeline, pbg: &'a wgpu::BindGroup,
+                      cp: &'a wgpu::RenderPipeline, cbg: &'a wgpu::BindGroup) {
+        rp.set_pipeline(pp);
+        rp.set_bind_group(0, pbg, &[]);
+        if self.kind_count[0] > 0 {
+            rp.draw(0..4, self.first[0]..self.first[0] + self.kind_count[0]);
+        }
+        if self.kind_count[3] > 0 {
+            rp.draw(0..4, self.first[3]..self.first[3] + self.kind_count[3]);
+        }
+        rp.set_pipeline(cp);
+        rp.set_bind_group(0, cbg, &[]);
+        if self.kind_count[1] > 0 {
+            rp.draw(0..self.trail_verts, self.first[1]..self.first[1] + self.kind_count[1]);
+        }
+        if self.kind_count[2] > 0 {
+            rp.draw(0..self.arc_verts, self.first[2]..self.first[2] + self.kind_count[2]);
+        }
+    }
+
+    /// one frame: extinction moments, emission, bloom pyramid, film curve, and the copy to the readback buffer
+    pub fn submit_frame(&self, slot: &D1Slot, u: &D1U, u_ext: &D1U, do_readback: bool) {
+        self.queue.write_buffer(&slot.u_buf, 0, bytemuck::bytes_of(u));
+        self.queue.write_buffer(&slot.u_ext_buf, 0, bytemuck::bytes_of(u_ext));
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let clear = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store };
+        let load = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store };
+        let ts_begin = |on: bool| {
+            if on {
+                slot.ts_query_set.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: None,
+                })
+            } else {
+                None
+            }
+        };
+        if slot.ext_on {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d1_extinction"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &slot.mom_view, resolve_target: None, ops: clear })],
+                timestamp_writes: ts_begin(true),
+                ..Default::default()
+            });
+            self.draw_scene(&mut rp, &self.point_ext_pipe, &slot.point_ext_bg, &self.curve_ext_pipe, &slot.curve_ext_bg);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d1_emission"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &slot.acc_view, resolve_target: None, ops: clear })],
+                timestamp_writes: ts_begin(!slot.ext_on),
+                ..Default::default()
+            });
+            self.draw_scene(&mut rp, &self.point_pipe, &slot.point_bg, &self.curve_pipe, &slot.curve_bg);
+        }
+        let nb = slot.bl_views.len();
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d1_bright"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &slot.bl_views[0], resolve_target: None, ops: clear })],
+                ..Default::default()
+            });
+            rp.set_pipeline(&self.bright_pipe);
+            rp.set_bind_group(0, &slot.bright_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        for i in 1..nb {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d1_down"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &slot.bl_views[i], resolve_target: None, ops: clear })],
+                ..Default::default()
+            });
+            rp.set_pipeline(&self.down_pipe);
+            rp.set_bind_group(0, &slot.down_bgs[i - 1], &[]);
+            rp.draw(0..3, 0..1);
+        }
+        for i in (1..nb).rev() {
+            let dst_w = slot.bloom_w[i - 1] as f64;
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d1_up"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &slot.bl_views[i - 1], resolve_target: None, ops: load })],
+                ..Default::default()
+            });
+            rp.set_pipeline(&self.up_pipe);
+            rp.set_bind_group(0, &slot.up_bgs[i - 1], &[]);
+            rp.set_blend_constant(wgpu::Color { r: dst_w, g: dst_w, b: dst_w, a: 1.0 });
+            rp.draw(0..3, 0..1);
+        }
+        {
+            let ts_end = slot.ts_query_set.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+                query_set: qs,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(1),
+            });
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d1_tone"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &slot.ldr_view, resolve_target: None, ops: clear })],
+                timestamp_writes: ts_end,
+                ..Default::default()
+            });
+            rp.set_pipeline(&self.tone_pipe);
+            rp.set_bind_group(0, &slot.tone_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        if do_readback {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &slot.ldr_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &slot.readback_buf,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(slot.bgra_padded_bpr), rows_per_image: Some(slot.h) },
+                },
+                wgpu::Extent3d { width: slot.w, height: slot.h, depth_or_array_layers: 1 },
+            );
+        }
+        if let (Some(qs), Some(rb), Some(sb)) = (&slot.ts_query_set, &slot.ts_resolve_buf, &slot.ts_readback_buf) {
+            enc.resolve_query_set(qs, 0..2, rb, 0);
+            enc.copy_buffer_to_buffer(rb, 0, sb, 0, 16);
+        }
+        self.queue.submit(Some(enc.finish()));
     }
 }

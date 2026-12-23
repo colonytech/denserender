@@ -1,0 +1,196 @@
+{
+  "schema": "denserender.drsp1_receipt.v1",
+  "date": "2026-12-23",
+  "protocol": "drsp1",
+  "hardware": "apple m6",
+  "pack": {
+    "scene": "pulsar 8-galaxy + monad point cloud",
+    "sources": "105 verified c11 capsule ports of eight explorers, two fourier-ring echo files, two receipts",
+    "primitives": 2280955,
+    "kind_counts": {
+      "point_splat": 2278041,
+      "phase_ribbon": 2188,
+      "filament_arc": 683,
+      "analytic_orb": 43
+    },
+    "stream_sha256": "322a4a7ed11fb5379605dc8f6c0b940ff871177ab92fc257e864ce757da29b37",
+    "seal224_sha256": "b0c30551b905ede0c77a3616d4073880d41cea37098aeaae782ddeb885e8cc5d"
+  },
+  "gates": {
+    "metal": {
+      "device": "Apple M6",
+      "lattice_modulus": 1474560000,
+      "primitives": 2280955,
+      "kind_counts": {
+        "point_splat": 2278041,
+        "phase_ribbon": 2188,
+        "filament_arc": 683,
+        "analytic_orb": 43
+      },
+      "primitives_with_phase_motion": 2280426,
+      "state_words": 4561910,
+      "seal224": "verified",
+      "seal224_sha256": "b0c30551b905ede0c77a3616d4073880d41cea37098aeaae782ddeb885e8cc5d",
+      "negative_control_flipped_bit": "altered",
+      "stream_sha256": "322a4a7ed11fb5379605dc8f6c0b940ff871177ab92fc257e864ce757da29b37",
+      "state_sha256_frame_0": "02054014e4ee1ecc3ca27ed90d3295ac742b103aace7d8c09e321002937a7422",
+      "state_sha256_frame_450": "b76dc273ae49c514435db6c40f33f6ccf61f38c536c2d19018a4ee0bef2db661",
+      "state_sha256_frame_1800": "5718118d3c2bcac9a5dc66d707d289001e57521cfbf933ef2af0e8425964a539",
+      "composition_mismatches_at_frames_1_37_450_899_900_1800": 0,
+      "gpu_jump_mismatches_at_those_frames": 0,
+      "period_closure_mismatches_at_frames_m_and_m_plus_37": 0,
+      "uncompute_residual_after_1800_reverse_steps": 0,
+      "forward_gpu_ms": 2706.594,
+      "reverse_gpu_ms": 2715.141,
+      "erased_bits_in_interior": 0,
+      "status": "verified"
+    },
+    "wgpu": {
+      "device": "Apple M6",
+      "lattice_modulus": 1474560000,
+      "primitives": 2280955,
+      "kind_counts": {
+        "point_splat": 2278041,
+        "phase_ribbon": 2188,
+        "filament_arc": 683,
+        "analytic_orb": 43
+      },
+      "primitives_with_phase_motion": 2280426,
+      "state_words": 4561910,
+      "seal224": "verified",
+      "seal224_sha256": "b0c30551b905ede0c77a3616d4073880d41cea37098aeaae782ddeb885e8cc5d",
+      "negative_control_flipped_bit": "altered",
+      "stream_sha256": "322a4a7ed11fb5379605dc8f6c0b940ff871177ab92fc257e864ce757da29b37",
+      "state_sha256_frame_0": "02054014e4ee1ecc3ca27ed90d3295ac742b103aace7d8c09e321002937a7422",
+      "state_sha256_frame_450": "b76dc273ae49c514435db6c40f33f6ccf61f38c536c2d19018a4ee0bef2db661",
+      "state_sha256_frame_1800": "5718118d3c2bcac9a5dc66d707d289001e57521cfbf933ef2af0e8425964a539",
+      "composition_mismatches_at_frames_1_37_450_899_900_1800": 0,
+      "gpu_jump_mismatches_at_those_frames": 0,
+      "period_closure_mismatches_at_frames_m_and_m_plus_37": 0,
+      "uncompute_residual_after_1800_reverse_steps": 0,
+      "forward_wall_ms": 2953.127,
+      "reverse_wall_ms": 2893.033,
+      "erased_bits_in_interior": 0,
+      "status": "verified",
+      "backend": "Metal"
+    },
+    "state_digests_equal_across_backends": true
+  },
+  "frames_7680x4320": {
+    "metal": {
+      "accumulation": "rgba32float",
+      "frames": [
+        {
+          "frame": 0,
+          "gpu_ms_median": 27.965,
+          "gpu_ms_min": 27.295,
+          "runs": 5,
+          "pixels_sha256": "2f6cc1df8b13ac1edf8ac79e4f7136365ee46c60b59879e2763d3239338578eb",
+          "picture": {
+            "black_fraction": 0.0,
+            "white_fraction": 0.00122,
+            "saturated_fraction": 0.00208,
+            "mean_luma": 0.2219,
+            "luma_p50": 0.0863,
+            "luma_p99": 0.9333
+          }
+        },
+        {
+          "frame": 36,
+          "gpu_ms_median": 27.272,
+          "gpu_ms_min": 27.253,
+          "runs": 5,
+          "pixels_sha256": "96ee6577006d51f98b46134499587a8a4f4481e019f34c7e45fc8246e74de2ed",
+          "picture": {
+            "black_fraction": 0.0,
+            "white_fraction": 0.00116,
+            "saturated_fraction": 0.00209,
+            "mean_luma": 0.2251,
+            "luma_p50": 0.0863,
+            "luma_p99": 0.9373
+          }
+        }
+      ]
+    },
+    "wgpu": {
+      "accumulation": "rgba16float",
+      "frames": [
+        {
+          "frame": 0,
+          "gpu_ms_median": 24.818,
+          "gpu_ms_min": 24.719,
+          "runs": 5,
+          "pixels_sha256": "332baab5166763de224ab4722c746b6838369b96dff861462411cc2f5445a354",
+          "picture": {
+            "black_fraction": 0.0,
+            "white_fraction": 0.0011,
+            "saturated_fraction": 0.00194,
+            "mean_luma": 0.2214,
+            "luma_p50": 0.0863,
+            "luma_p99": 0.9333
+          }
+        },
+        {
+          "frame": 36,
+          "gpu_ms_median": 24.938,
+          "gpu_ms_min": 24.851,
+          "runs": 5,
+          "pixels_sha256": "0212097f4d860123a290c63d50d1dff64eb204b7229d7c3492489fc95268fa5c",
+          "picture": {
+            "black_fraction": 0.0,
+            "white_fraction": 0.00105,
+            "saturated_fraction": 0.00193,
+            "mean_luma": 0.2245,
+            "luma_p50": 0.0863,
+            "luma_p99": 0.9333
+          }
+        }
+      ]
+    }
+  },
+  "frames_15360x8640": {
+    "metal": {
+      "accumulation": "rgba16float",
+      "frames": [
+        {
+          "frame": 0,
+          "gpu_ms_median": 343.315,
+          "gpu_ms_min": 88.816,
+          "runs": 2,
+          "pixels_sha256": "6a06b3746c391b947f28c495b1def046602da437bc2578bcdd992b2e218e0e24",
+          "picture": {
+            "black_fraction": 0.0,
+            "white_fraction": 0.00123,
+            "saturated_fraction": 0.00202,
+            "mean_luma": 0.2158,
+            "luma_p50": 0.0706,
+            "luma_p99": 0.9333
+          }
+        }
+      ]
+    }
+  },
+  "backend_parity_1920x1080_frame_0": {
+    "pixels_sampled": 414720,
+    "mean_abs_diff_8bit": 0.0068,
+    "within_2_of_255": 1.0,
+    "max_channel_diff": 2,
+    "luma_correlation": 1.0
+  },
+  "lean": {
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "files": 4,
+    "theorems_and_lemmas": 71,
+    "print_axioms": 55,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "sorry": 0
+  },
+  "tests": {
+    "cargo_test": "13 passed, 0 failed",
+    "c11_kernel_selftest": "33 checks, 0 failures, 19 negative controls refused"
+  }
+}

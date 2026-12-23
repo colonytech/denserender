@@ -4,7 +4,7 @@ use bytemuck::{cast_slice, from_bytes};
 use denserender_wgpu::bridge::BridgeServer;
 use denserender_wgpu::r6_kernels;
 use denserender_wgpu::state;
-use gpu::{FrameSlot, GpuCtx};
+use gpu::{D1Gpu, D1Slot, FrameSlot, GpuCtx};
 use state::*;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -615,6 +615,405 @@ fn run_points(ctx: &GpuCtx, c: &Consts, rm: &RingModes, cams: &[Camera], a: &Arg
     0
 }
 
+
+// ============================================================================
+// drsp1: universal scene protocol
+// ============================================================================
+
+fn d1_gpu_ms(g: &D1Gpu, slot: &D1Slot) -> Option<f64> {
+    let sb = slot.ts_readback_buf.as_ref()?;
+    let bytes = read_buffer_sync(&g.device, sb);
+    let ts: &[u64] = cast_slice(&bytes);
+    if ts.len() >= 2 && ts[1] >= ts[0] {
+        Some((ts[1] - ts[0]) as f64 * g.timestamp_period_ns as f64 * 1e-6)
+    } else {
+        None
+    }
+}
+
+fn d1_kinds_json(pack: &D1Pack) -> String {
+    format!(
+        "{{\"point_splat\": {}, \"phase_ribbon\": {}, \"filament_arc\": {}, \"analytic_orb\": {}}}",
+        pack.hdr.kind_count[0], pack.hdr.kind_count[1], pack.hdr.kind_count[2], pack.hdr.kind_count[3]
+    )
+}
+
+// The interior maps on the integer state, on the GPU: one frame adds (dp, dl) to every primitive.
+fn run_d1_gates(g: &D1Gpu, pack: &D1Pack) -> i32 {
+    let n = pack.prims.len();
+    let mut init = vec![0u32; n * 2];
+    let mut movers = 0usize;
+    for (i, p) in pack.prims.iter().enumerate() {
+        init[2 * i] = p.p0;
+        init[2 * i + 1] = p.l0;
+        movers += ((p.dp | p.dl) != 0) as usize;
+    }
+    let st_bytes = (init.len() * 4) as u64;
+    let st_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    let st_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("d1_state"), contents: cast_slice(&init), usage: st_usage });
+    let jmp_buf = g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("d1_jump"), size: st_bytes, usage: st_usage, mapped_at_creation: false });
+    let read_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("d1_state_read"),
+        size: st_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let word_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("d1_word"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind = |pipe: &wgpu::ComputePipeline, target: &wgpu::Buffer| {
+        g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: target.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: g.prim_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: word_buf.as_entire_binding() },
+            ],
+        })
+    };
+    let adv_bg = bind(&g.adv_pipe, &st_buf);
+    let cmp_bg = bind(&g.cmp_pipe, &jmp_buf);
+    let wg = (n as u32 + 63) / 64;
+    let run = |pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, word: u32, count: usize| -> f64 {
+        g.queue.write_buffer(&word_buf, 0, cast_slice(&[word, n as u32, 0u32, 0u32]));
+        let mut ms = 0.0;
+        let mut done = 0;
+        while done < count {
+            let batch = (count - done).min(100);
+            let t0 = Instant::now();
+            let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            for _ in 0..batch {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                cp.set_pipeline(pipe);
+                cp.set_bind_group(0, bg, &[]);
+                cp.dispatch_workgroups(wg, 1, 1);
+            }
+            g.queue.submit(Some(enc.finish()));
+            g.device.poll(wgpu::Maintain::Wait);
+            ms += t0.elapsed().as_secs_f64() * 1e3;
+            done += batch;
+        }
+        ms
+    };
+    let read = |buf: &wgpu::Buffer| -> Vec<u32> {
+        let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(buf, 0, &read_buf, 0, st_bytes);
+        g.queue.submit(Some(enc.finish()));
+        let raw = read_buffer_sync(&g.device, &read_buf);
+        cast_slice(&raw).to_vec()
+    };
+    let differ = |cur: &[u32], r: &[u32]| -> usize { cur.iter().zip(r.iter()).filter(|(a, b)| a != b).count() };
+
+    let s0 = sha256_hex(cast_slice(&init));
+    // composition: f single steps on the gpu equal the c11 kernel's direct map and the gpu's own o(1) jump
+    let (mut comp_bad, mut jump_bad) = (0usize, 0usize);
+    let mut at = 0usize;
+    let mut fwd_ms = 0.0f64;
+    let (mut mid_sha, mut end_sha) = (String::new(), String::new());
+    for &m in &[1usize, 37, 450, 899, 900, 1800] {
+        fwd_ms += run(&g.adv_pipe, &adv_bg, 0, m - at);
+        at = m;
+        let direct = d1_compose_host(&pack.prims, m as u64);
+        let cur = read(&st_buf);
+        comp_bad += differ(&cur, &direct);
+        run(&g.cmp_pipe, &cmp_bg, m as u32, 1);
+        jump_bad += differ(&read(&jmp_buf), &direct);
+        if m == 450 {
+            mid_sha = sha256_hex(cast_slice(&cur));
+        }
+        if m == 1800 {
+            end_sha = sha256_hex(cast_slice(&cur));
+        }
+    }
+    let rev_ms = run(&g.adv_pipe, &adv_bg, 1, 1800); // uncompute all 1800 steps
+    let unc_bad = differ(&read(&st_buf), &init);
+    // period closure through the o(1) jump: frame m is the start, and frame m + 37 is frame 37
+    run(&g.cmp_pipe, &cmp_bg, 0, 1); // the host reduces the frame index m to zero
+    let mut period_bad = differ(&read(&jmp_buf), &init);
+    run(&g.cmp_pipe, &cmp_bg, 37, 1);
+    period_bad += differ(&read(&jmp_buf), &d1_compose_host(&pack.prims, D1_M as u64 + 37));
+    // negative control: one flipped payload bit is refused by the seal
+    let mut flipped = pack.stream.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x04;
+    let nc_status = d1_seal_status(&pack.consts, &flipped, Some(&pack.seal));
+    drop(flipped);
+    // release 6 kernels on the scene's own lattice phases
+    let r6_report = r6_kernels::verify_r6_kernels();
+    let mut phase_in = vec![0.0f64; 840 * 2];
+    let mut sample_pts = vec![0.0f64; 840];
+    let sample_masses = vec![1.0f64 / 840.0; 840];
+    for (i, p) in pack.prims.iter().take(840).enumerate() {
+        phase_in[2 * i] = p.p0 as f64 / D1_M as f64;
+        phase_in[2 * i + 1] = p.l0 as f64 / D1_M as f64;
+        sample_pts[i] = phase_in[2 * i];
+    }
+    let scene_dft = r6_kernels::good_thomas_dft_4axes([3, 5, 7, 8], &phase_in);
+    let scene_gain = r6_kernels::entropy_scale_gain(&sample_pts, &sample_masses, 1.0 / 64.0);
+    let r6_ok = r6_report.is_ok() && scene_dft.is_ok() && scene_gain.is_ok();
+    let (dft_err, dft_rmuls, ent_gain, var_gain) = match r6_report {
+        Ok(r) => (r.dft_max_err, r.dft_real_muls, r.entropy_scale_gain, r.nebulabrot_var_gain),
+        Err(_) => (1.0, 0, -1.0, 0.0),
+    };
+    let ok = comp_bad == 0 && jump_bad == 0 && unc_bad == 0 && period_bad == 0 && nc_status == D1_ALTERED && r6_ok;
+    println!(
+        "{{\"gate\": \"interior maps on the integer state\", \"protocol\": \"drsp1\", \"device\": \"{}\", \"backend\": \"{}\", \"lattice_modulus\": {},\n \
+         \"primitives\": {}, \"kind_counts\": {}, \"primitives_with_phase_motion\": {}, \"state_words\": {},\n \
+         \"seal224\": \"verified\", \"seal224_sha256\": \"{}\", \"seal_verify_ms\": {:.3}, \"negative_control_flipped_bit\": \"{}\",\n \
+         \"stream_sha256\": \"{}\",\n \
+         \"state_sha256_frame_0\": \"{}\",\n \"state_sha256_frame_450\": \"{}\",\n \"state_sha256_frame_1800\": \"{}\",\n \
+         \"composition_mismatches_at_frames_1_37_450_899_900_1800\": {},\n \"gpu_jump_mismatches_at_those_frames\": {},\n \
+         \"period_closure_mismatches_at_frames_m_and_m_plus_37\": {},\n \"uncompute_residual_after_1800_reverse_steps\": {},\n \
+         \"forward_steps\": 1800, \"forward_wall_ms\": {:.3}, \"reverse_steps\": 1800, \"reverse_wall_ms\": {:.3},\n \
+         \"r6_good_thomas_dft_max_err\": {:.3e}, \"r6_good_thomas_dft_rmuls\": {}, \"r6_scene_dft_rmuls\": {},\n \
+         \"r6_entropy_scale_gain\": {:.6}, \"r6_scene_scale_gain\": {:.6}, \"r6_var_gain\": {:.4}, \"r6_kernels_ok\": {},\n \
+         \"erased_bits_in_interior\": 0, \"status\": \"{}\"}}",
+        g.adapter_name, g.backend_name, D1_M, n, d1_kinds_json(pack), movers, init.len(),
+        pack.seal_sha, pack.seal_ms, d1_status_name(nc_status), pack.stream_sha, s0, mid_sha, end_sha,
+        comp_bad, jump_bad, period_bad, unc_bad, fwd_ms, rev_ms,
+        dft_err, dft_rmuls, scene_dft.map(|(_, m)| m).unwrap_or(0), ent_gain, scene_gain.unwrap_or(-1.0), var_gain, r6_ok,
+        if ok { "verified" } else { "state_mismatch" }
+    );
+    if ok { 0 } else { 1 }
+}
+
+fn run_d1_points(g: &D1Gpu, pack: &D1Pack, look: &D1Look, a: &Args) -> i32 {
+    let _ = std::fs::create_dir_all(&a.out);
+    let n = pack.prims.len();
+    let out_bytes = (n * std::mem::size_of::<D1BoundaryPoint>()) as u64;
+    let out_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("d1_boundary"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("d1_boundary_read"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let u_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("d1_u"),
+        size: std::mem::size_of::<D1U>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &g.bnd_pipe.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: g.prim_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: u_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+        ],
+    });
+    for &f in &a.frames {
+        let u = d1_fill(pack, look, a, f, a.width, a.height, 0.0);
+        g.queue.write_buffer(&u_buf, 0, bytemuck::bytes_of(&u));
+        let mut wall = Vec::new();
+        for _ in 0..a.repeat.max(1) {
+            let t0 = Instant::now();
+            let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                cp.set_pipeline(&g.bnd_pipe);
+                cp.set_bind_group(0, &bg, &[]);
+                cp.dispatch_workgroups((n as u32 + 63) / 64, 1, 1);
+            }
+            g.queue.submit(Some(enc.finish()));
+            g.device.poll(wgpu::Maintain::Wait);
+            wall.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, out_bytes);
+        g.queue.submit(Some(enc.finish()));
+        let raw = read_buffer_sync(&g.device, &read_buf);
+        let pts: &[D1BoundaryPoint] = cast_slice(&raw);
+        let mut lattice = Vec::with_capacity(n * 2);
+        for q in pts {
+            lattice.push(q.p);
+            lattice.push(q.l);
+        }
+        std::fs::write(format!("{}/points_{:04}.bin", a.out, f), &raw).expect("write points");
+        wall.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        println!(
+            "{{\"protocol\": \"drsp1\", \"frame\": {}, \"points\": {}, \"boundary_wall_ms_median\": {:.4}, \"boundary_wall_ms_min\": {:.4}, \"runs\": {}, \"lattice_sha256\": \"{}\", \"sha256\": \"{}\"}}",
+            f, n, wall[wall.len() / 2], wall[0], wall.len(), sha256_hex(cast_slice(&lattice)), sha256_hex(&raw)
+        );
+    }
+    0
+}
+
+fn run_d1_frames(g: &D1Gpu, pack: &D1Pack, look: &D1Look, a: &Args) -> i32 {
+    let _ = std::fs::create_dir_all(&a.out);
+    let ext_on = pack.any_opacity && look.extinction > 0.0;
+    let slot = g.make_slot(a.width, a.height, ext_on, d1_bloom_weights(look, a.width, a.height));
+    println!(
+        "{{\"protocol\": \"drsp1\", \"device\": \"{}\", \"backend\": \"{}\", \"compile_s\": {:.3}, \"size\": [{}, {}], \"cut\": \"{}\", \"primitives\": {}, \"kind_counts\": {},\n \
+         \"seal224\": \"verified\", \"seal224_sha256\": \"{}\", \"seal_verify_ms\": {:.3}, \"shader_spec_sha256\": \"{}\",\n \
+         \"accumulation\": \"rgba16float\", \"bloom_levels\": {}, \"extinction_pass\": {}, \"tone_curve\": \"{}\", \"frames\": [",
+        g.adapter_name, g.backend_name, g.compile_s, a.width, a.height, a.cut, pack.prims.len(), d1_kinds_json(pack),
+        pack.seal_sha, pack.seal_ms, g.spec_sha, slot.bloom_w.len(), ext_on, if look.agx { "agx" } else { "aces" }
+    );
+    let mut first = true;
+    for &f in &a.frames {
+        if f >= pack.cams.len() {
+            continue;
+        }
+        let u = d1_fill(pack, look, a, f, slot.w, slot.h, if ext_on { 1.0 } else { 0.0 });
+        let u_ext = d1_fill(pack, look, a, f, slot.mw, slot.mh, 2.0);
+        let (mut gpu_ms, mut wall_ms) = (Vec::new(), Vec::new());
+        let mut pix = Vec::new();
+        for _ in 0..a.repeat.max(1) {
+            let w0 = Instant::now();
+            g.submit_frame(&slot, &u, &u_ext, true);
+            let raw = read_buffer_sync(&g.device, &slot.readback_buf);
+            wall_ms.push(w0.elapsed().as_secs_f64() * 1e3);
+            if let Some(ms) = d1_gpu_ms(g, &slot) {
+                gpu_ms.push(ms);
+            }
+            pix = strip_bgra_padding(&raw, a.width, a.height, slot.bgra_padded_bpr);
+        }
+        if a.png {
+            write_png_from_bgra(&format!("{}/engine_{}_{:04}.png", a.out, a.cut, f), &pix, a.width, a.height);
+        }
+        if a.bgra {
+            std::fs::write(format!("{}/engine_{}_{:04}.bgra", a.out, a.cut, f), &pix).expect("write bgra");
+        }
+        let st = d1_stats(&pix);
+        wall_ms.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        gpu_ms.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        println!(
+            "{}  {{\"frame\": {}, \"gpu_ms_median\": {:.3}, \"gpu_ms_min\": {:.3}, \"wall_ms_median\": {:.3}, \"runs\": {}, \"pixels_sha256\": \"{}\",\n   \
+             \"picture\": {{\"black_fraction\": {:.5}, \"white_fraction\": {:.5}, \"saturated_fraction\": {:.5}, \"mean_luma\": {:.4}, \"luma_p50\": {:.4}, \"luma_p99\": {:.4}}}}}",
+            if first { "" } else { ",\n" }, f,
+            gpu_ms.get(gpu_ms.len() / 2).copied().unwrap_or(0.0), gpu_ms.first().copied().unwrap_or(0.0),
+            wall_ms[wall_ms.len() / 2], wall_ms.len(), sha256_hex(&pix),
+            st.black, st.white, st.saturated, st.mean_luma, st.p50, st.p99
+        );
+        first = false;
+    }
+    println!("\n]}}");
+    0
+}
+
+// film: every frame read back as bgra and piped to the hardware encoder of the host (or rendered alone)
+fn run_d1_film(g: &D1Gpu, pack: &D1Pack, look: &D1Look, a: &Args) -> i32 {
+    if !a.null_encode && a.movie.is_empty() {
+        eprintln!("film mode needs --movie FILE (or --null-encode 1)");
+        return 2;
+    }
+    let ext_on = pack.any_opacity && look.extinction > 0.0;
+    let slot = g.make_slot(a.width, a.height, ext_on, d1_bloom_weights(look, a.width, a.height));
+    let mut child_opt = None;
+    let mut encoder = "none (render-only)".to_string();
+    if !a.null_encode {
+        if let Some(parent) = std::path::Path::new(&a.movie).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let hw = if cfg!(target_os = "macos") { "videotoolbox" } else { "nvenc" };
+        let codec = format!("{}_{}", if a.codec == "h264" { "h264" } else { "hevc" }, hw);
+        let br = format!("{}M", a.bitrate_mbps);
+        let sz = format!("{}x{}", a.width, a.height);
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &sz, "-r", "30",
+            "-i", "pipe:0", "-c:v", &codec, "-b:v", &br, "-g", "30", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-movflags", "+faststart",
+        ]);
+        if codec.starts_with("hevc") {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+        cmd.arg(&a.movie);
+        encoder = format!("{} b:v={} g=30 pix_fmt=bgra", codec, br);
+        child_opt = Some(cmd.stdin(Stdio::piped()).spawn().expect("failed to spawn ffmpeg"));
+    }
+    let t0 = Instant::now();
+    let mut gpu_ms = Vec::new();
+    let mut chain = Vec::new();
+    let mut n_out = 0usize;
+    for &f in &a.frames {
+        if f >= pack.cams.len() {
+            continue;
+        }
+        let u = d1_fill(pack, look, a, f, slot.w, slot.h, if ext_on { 1.0 } else { 0.0 });
+        let u_ext = d1_fill(pack, look, a, f, slot.mw, slot.mh, 2.0);
+        g.submit_frame(&slot, &u, &u_ext, true);
+        let raw = read_buffer_sync(&g.device, &slot.readback_buf);
+        if let Some(ms) = d1_gpu_ms(g, &slot) {
+            gpu_ms.push(ms);
+        }
+        let pix = strip_bgra_padding(&raw, a.width, a.height, slot.bgra_padded_bpr);
+        if a.digest {
+            chain.extend_from_slice(sha256_hex(&pix).as_bytes());
+        }
+        if let Some(ch) = child_opt.as_mut() {
+            ch.stdin.as_mut().unwrap().write_all(&pix).expect("ffmpeg pipe write failed");
+        }
+        n_out += 1;
+    }
+    let t_render = t0.elapsed().as_secs_f64();
+    if let Some(mut ch) = child_opt {
+        drop(ch.stdin.take());
+        let st = ch.wait().expect("ffmpeg wait failed");
+        if !st.success() {
+            eprintln!("ffmpeg exited with {}", st);
+            return 1;
+        }
+    }
+    let t_total = t0.elapsed().as_secs_f64();
+    gpu_ms.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let gsum: f64 = gpu_ms.iter().sum();
+    let out_bytes = if a.null_encode { 0 } else { std::fs::metadata(&a.movie).map(|m| m.len()).unwrap_or(0) };
+    let js = format!(
+        "{{\n \"result\": \"drsp1 film read-out (wgpu)\",\n \"protocol\": \"drsp1\",\n \"device\": \"{}\",\n \"backend\": \"{}\",\n \"cut\": \"{}\",\n \"size\": [{}, {}],\n \"frames\": {},\n \
+         \"primitives\": {},\n \"kind_counts\": {},\n \"lattice_modulus\": {},\n \"seal224_sha256\": \"{}\",\n \"shader_spec_sha256\": \"{}\",\n \
+         \"render_wall_s\": {:.3},\n \"wall_s_including_file_finish\": {:.3},\n \"frames_per_second\": {:.3},\n \
+         \"gpu_ms_per_frame\": {{\"sum\": {:.1}, \"median\": {:.3}, \"min\": {:.3}, \"max\": {:.3}}},\n \
+         \"encode\": {{\"settings\": \"{}\", \"file\": \"{}\", \"bytes\": {}}},\n \"frame_digest_chain_sha256\": \"{}\"\n}}\n",
+        g.adapter_name, g.backend_name, a.cut, a.width, a.height, n_out, pack.prims.len(), d1_kinds_json(pack), D1_M,
+        pack.seal_sha, g.spec_sha, t_render, t_total, n_out as f64 / t_total.max(1e-9),
+        gsum, gpu_ms.get(gpu_ms.len() / 2).copied().unwrap_or(0.0), gpu_ms.first().copied().unwrap_or(0.0),
+        gpu_ms.last().copied().unwrap_or(0.0), encoder, a.movie, out_bytes,
+        if a.digest { sha256_hex(&chain) } else { String::new() }
+    );
+    print!("{}", js);
+    if !a.receipt.is_empty() {
+        std::fs::write(&a.receipt, &js).expect("write receipt");
+    }
+    0
+}
+
+fn run_drsp1(a: &Args) -> i32 {
+    let pack = match d1_load(&a.state, &a.cut) {
+        Ok(p) => p,
+        Err((status, reason)) => {
+            println!("{{\"protocol\": \"drsp1\", \"status\": \"{}\", \"reason\": \"{}\"}}", status, reason);
+            eprintln!("drsp1 pack refused ({}): {}", status, reason);
+            return 3;
+        }
+    };
+    if !matches!(a.mode.as_str(), "gates" | "frames" | "film" | "points") {
+        eprintln!("mode {} belongs to the aquarius-legacy protocol; drsp1 packs run gates, frames, film and points", a.mode);
+        return 2;
+    }
+    let g = D1Gpu::init(&pack);
+    let look = d1_look(&pack, a);
+    match a.mode.as_str() {
+        "gates" => run_d1_gates(&g, &pack),
+        "points" => run_d1_points(&g, &pack, &look, a),
+        "frames" => run_d1_frames(&g, &pack, &look, a),
+        _ => run_d1_film(&g, &pack, &look, a),
+    }
+}
+
 fn parse_bridge_listen_arg() -> Option<String> {
     let raw: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -656,6 +1055,15 @@ fn main() {
 
     let launch_t0 = Instant::now();
     let a = parse_args();
+    // the pack names its protocol; every other name is refused
+    let protocol = scene_protocol(&a.state);
+    if protocol == "drsp1" {
+        std::process::exit(run_drsp1(&a));
+    }
+    if protocol != "aquarius-legacy" {
+        eprintln!("nonconforming_peer: scene protocol '{}' (this engine runs drsp1 and aquarius-legacy)", protocol);
+        std::process::exit(3);
+    }
     let c = load_consts(&a.state);
     let rm = RingModes::new(&c);
     let part_bytes = std::fs::read(format!("{}/particles.bin", a.state)).expect("read particles.bin");

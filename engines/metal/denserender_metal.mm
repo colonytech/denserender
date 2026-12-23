@@ -1,5 +1,9 @@
 // denserender_metal: native Apple Silicon Metal softspace particle & analytic boundary render engine.
 //
+// Two scene protocols share one lattice.  A pack whose consts.json names "protocol": "drsp1" runs the universal
+// scene protocol (see the drsp1 sections below): a stream of 80-byte primitives of any count.  A pack without the
+// key, or with "aquarius-legacy", runs the twelve-vessel loop described next.
+//
 // Interior state: one point of Z_M x Z_M per particle (meridional phase, swirl phase),
 // M = 22500 * 2^16, with resident invariants (vessel, shell, colour channel, radius, shimmer).
 // Interior map: one time unit (1/750 s) adds n * 2^16 to the meridional phase and 6 * 2^16
@@ -25,9 +29,13 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <set>
+#include <cstring>
 #include <algorithm>
 #include <mach/mach_time.h>
+#include <unistd.h>
 #include "r6_kernels.h"
+#include "drsp1.h"
 
 // ------------------------------------------------------------------ lattice and layout
 static const uint32_t UNITS = 22500;            // time units in one flow period (30 s)
@@ -1040,6 +1048,595 @@ fragment float4 ring_tone_fs(RingV in [[stage_in]], texture2d<float> hdr [[textu
 }
 )METAL";
 
+// ------------------------------------------------------------------ drsp1: universal scene protocol
+// One 80-byte primitive per record (src/drsp1/drsp1.h, proofs/lean/drsp1_spec.lean).  Interior state: one point of
+// Z_M x Z_M per primitive; one frame adds (dp, dl) modulo M.  Boundary: every vertex reads its primitive's lattice
+// point at the frame through the closed-form jump (one shift-add multiply, one modular add on 32-bit words) and
+// evaluates the primitive analytically; nothing about the scene is compiled into this source.
+static const char *kDrsp1Body = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+#define TWO_PI 6.283185307179586f
+#define PI_F 3.141592653589793f
+constant uint MMOD = 1474560000u;
+
+struct Prim {
+    packed_float3 pos; float radius;
+    packed_float3 a; float intensity;
+    packed_float3 b; float opacity;
+    packed_float3 col; uint tag;
+    uint p0; uint l0; uint dp; uint dl;
+};
+
+struct D1U {
+    float4 camPos;      // xyz
+    float4 right;       // xyz, w = 1 / tanHalfX
+    float4 up;          // xyz, w = 1 / tanHalfY
+    float4 fwd;         // xyz, w = pixels per world unit at unit depth
+    float4 aPos, aRight, aUp, aFwd;     // camera at shutter open
+    float4 bPos, bRight, bUp, bFwd;     // camera at shutter close
+    float4 size;        // x = W, y = H, z = near, w = far
+    float4 lens;        // x = circle of confusion at infinity (px), y = focus distance, z = pixel sigma (px), w = kernel cap (px)
+    float4 emit;        // x = emission gain, y = halo scale, z = halo gain, w = scintillation depth
+    float4 ext;         // x = extinction gain, y = 1 / depth scale, z = depth sigma floor, w = 0 without absorbers, 1 emission pass over the moments, 2 the extinction pass
+    float4 arc;         // x = arc turns, y = arc floor, z = arc pulse width, w = shutter fraction
+    float4 tone;        // x = exposure, y = film slope, z = saturation, w = vignette
+    float4 post;        // x = bloom intensity, y = bloom threshold, z = 0 for the aces film curve, else the agx contrast power, w = dither amplitude
+    float4 bg;          // rgb = background radiance, w = radius scale
+    uint frame;         // frame index modulo M
+    uint trailStride;   // frames between two trail samples
+    uint trailSamples;  // samples of one phase_ribbon
+    uint arcSamples;    // samples of one filament_arc
+};
+
+// ---- lattice maps on 32-bit words (gpu_addmod, gpu_mulmod of the lean spec)
+static inline uint d1_addmod(uint a, uint b) { uint s = a + b; return s >= MMOD ? s - MMOD : s; }
+static inline uint d1_negmod(uint d) { return d == 0u ? 0u : MMOD - d; }
+static inline uint d1_mulmod(uint f, uint d)
+{
+    uint acc = 0u, base = d;
+    for (; f != 0u; f >>= 1) {
+        if ((f & 1u) != 0u) acc = d1_addmod(acc, base);
+        base = d1_addmod(base, base);
+    }
+    return acc;
+}
+// lattice word as a signed angle in (-pi, pi]
+static inline float d1_angle(uint P)
+{
+    int s = P >= (MMOD >> 1) ? int(P) - int(MMOD) : int(P);
+    return float(s) * (TWO_PI / 1474560000.0f);
+}
+
+kernel void d1_advance(device uint *state [[buffer(0)]],
+                       const device Prim *prims [[buffer(1)]],
+                       constant uint &reverse [[buffer(2)]],
+                       uint tid [[thread_position_in_grid]])
+{
+    uint ip = prims[tid].dp, il = prims[tid].dl;
+    if (reverse != 0u) { ip = d1_negmod(ip); il = d1_negmod(il); }
+    state[2u * tid] = d1_addmod(state[2u * tid], ip);
+    state[2u * tid + 1u] = d1_addmod(state[2u * tid + 1u], il);
+}
+
+// the direct O(1) jump of every primitive to one frame
+kernel void d1_compose(device uint *state [[buffer(0)]],
+                       const device Prim *prims [[buffer(1)]],
+                       constant uint &frame [[buffer(2)]],
+                       uint tid [[thread_position_in_grid]])
+{
+    state[2u * tid] = d1_addmod(prims[tid].p0, d1_mulmod(frame, prims[tid].dp));
+    state[2u * tid + 1u] = d1_addmod(prims[tid].l0, d1_mulmod(frame, prims[tid].dl));
+}
+
+// ---- boundary evaluation
+static inline float2 d1_screen(float3 pw, float4 camPos, float4 right, float4 up, float4 fwd, float2 halfSize, float nearZ)
+{
+    float3 r = pw - camPos.xyz;
+    float z = max(dot(r, fwd.xyz), nearZ);
+    return float2(dot(r, right.xyz) * right.w, dot(r, up.xyz) * up.w) / z * halfSize;
+}
+
+// orbit of a point_splat or analytic_orb: centre and velocity per frame
+static inline void d1_orbit(Prim p, uint P, thread float3 &c, thread float3 &vel)
+{
+    float th = d1_angle(P);
+    float ct = cos(th), st = sin(th);
+    float3 a = float3(p.a), b = float3(p.b);
+    c = float3(p.pos) + a * ct + b * st;
+    vel = (b * ct - a * st) * d1_angle(p.dp);
+}
+
+// one sample of a phase_ribbon: the harmonic torus curve at the lattice point (P, L), and its direction of travel
+static inline void d1_ribbon(Prim p, uint P, uint L, thread float3 &c, thread float3 &tang)
+{
+    float th = d1_angle(P), la = d1_angle(L);
+    float ct = cos(th), st = sin(th), cl = cos(la), sl = sin(la);
+    float3 a = float3(p.a), b = float3(p.b);
+    float rho = float((p.tag >> 8) & 255u) * (1.0f / 255.0f);
+    float3 e = a * ct + b * st;
+    float3 de = b * ct - a * st;
+    float3 nx = cross(a, b);
+    float nl = length(nx);
+    float3 n = nl > 1e-20f ? nx / nl : float3(0.0f);
+    float tube = rho * sqrt(length(a) * length(b));
+    c = float3(p.pos) + (1.0f + rho * cl) * e + (tube * sl) * n;
+    tang = d1_angle(p.dp) * (1.0f + rho * cl) * de + d1_angle(p.dl) * ((tube * cl) * n - (rho * sl) * e);
+}
+
+// one sample of a filament_arc at u in [0, 1]: a mirror-symmetric cubic from the anchor to the end node, leaving
+// the anchor along the tangent, with a helical ripple whose phase is the secondary lattice angle
+static inline void d1_arc(Prim p, float u, float la, float turns, thread float3 &c, thread float3 &tang)
+{
+    float3 A = float3(p.pos), B = float3(p.b), T = float3(p.a);
+    float3 chord = B - A;
+    float cl = length(chord);
+    float3 ch = cl > 1e-20f ? chord / cl : float3(0.0f, 0.0f, 1.0f);
+    float3 T2 = 2.0f * dot(T, ch) * ch - T;
+    float3 P1 = A + T * (1.0f / 3.0f), P2 = B - T2 * (1.0f / 3.0f);
+    float v = 1.0f - u;
+    c = v * v * v * A + 3.0f * v * v * u * P1 + 3.0f * v * u * u * P2 + u * u * u * B;
+    tang = 3.0f * (v * v * (P1 - A) + 2.0f * v * u * (P2 - P1) + u * u * (B - P2));
+    float rho = float((p.tag >> 8) & 255u) * (1.0f / 255.0f);
+    if (rho > 0.0f && turns != 0.0f) {
+        float tl = length(tang);
+        float3 t = tl > 1e-20f ? tang / tl : ch;
+        float3 side = cross(ch, T);
+        float sl = length(side);
+        float3 ref = sl > 1e-12f ? side / sl : (fabs(ch.z) < 0.9f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f));
+        float3 n1 = cross(t, ref);
+        n1 = n1 / (length(n1) + 1e-20f);
+        float3 n2 = cross(t, n1);
+        float amp = rho * 0.08f * cl;
+        float env = sin(PI_F * u), ph = TWO_PI * turns * u + la;
+        float3 spin = n1 * cos(ph) + n2 * sin(ph);
+        c += (amp * env) * spin;
+        tang += amp * (PI_F * cos(PI_F * u)) * spin + (amp * env * TWO_PI * turns) * (n2 * cos(ph) - n1 * sin(ph));
+    }
+}
+
+// fraction of light that survives the absorbers in front of depth z along the pixel through s (pixels from the
+// centre): the extinction pass leaves, per pixel, the total optical depth and its first two depth moments
+static inline float d1_transmit(float2 s, float z, constant D1U &u, texture2d<float> mom)
+{
+    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    if (u.ext.w < 0.5f || u.ext.w > 1.5f) return 1.0f;
+    float2 uv = float2(0.5f + s.x / u.size.x, 0.5f - s.y / u.size.y);
+    float4 m = mom.sample(smp, uv, level(0.0f));
+    if (m.x < 1e-5f) return 1.0f;
+    float mu = m.y / m.x;
+    float var = max(m.z / m.x - mu * mu, u.ext.z * u.ext.z);
+    float t = (z * u.ext.y - mu) / sqrt(var);
+    return exp(-m.x / (1.0f + exp(-1.702f * t)));
+}
+
+static inline float d1_optical_depth(float opacity) { return -log(max(1.0f - opacity, 1e-4f)); }
+
+// ---- point_splat and analytic_orb: one camera-facing quad per primitive
+struct PointV {
+    float4 position [[position]];
+    float2 q;                          // splat: offset in sigmas along and across the motion; orb: offset in orb radii
+    float3 col [[flat]];               // emission at the profile's unit value
+    float4 par [[flat]];               // splat: x = core weight, y = halo weight, z = 1 / halo scale^2; orb: x = shell ratio, y = glow, z = edge softness; w = kind
+    float2 dep [[flat]];               // x = optical depth at the profile's unit value, y = normalized depth
+};
+
+vertex PointV d1_point_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
+                          const device Prim *prims [[buffer(0)]],
+                          constant D1U &u [[buffer(1)]],
+                          texture2d<float> mom [[texture(0)]])
+{
+    Prim p = prims[iid];
+    PointV o;
+    o.position = float4(0.0f, 0.0f, -1.0f, 1.0f);
+    o.q = float2(0.0f);
+    o.col = float3(0.0f);
+    o.par = float4(0.0f);
+    o.dep = float2(0.0f);
+    // each pass draws the primitives that act in it: absorbers in the extinction pass, emitters in the emission pass
+    bool absorbing = u.ext.w > 1.5f;
+    if (p.radius <= 0.0f || (absorbing ? p.opacity <= 0.0f : p.intensity <= 0.0f)) return o;
+    uint kind = p.tag & 255u;
+    float shape = float((p.tag >> 8) & 255u) * (1.0f / 255.0f);
+    uint P = d1_addmod(p.p0, d1_mulmod(u.frame, p.dp));
+    uint L = d1_addmod(p.l0, d1_mulmod(u.frame, p.dl));
+    float3 c, vel;
+    d1_orbit(p, P, c, vel);
+    float3 rel = c - u.camPos.xyz;
+    float z = dot(rel, u.fwd.xyz);
+    if (z <= u.size.z) return o;
+    float2 hs = u.size.xy * 0.5f;
+    float pxPerUnit = u.fwd.w / z;
+    float2 s0 = float2(dot(rel, u.right.xyz) * u.right.w, dot(rel, u.up.xyz) * u.up.w) / z * hs;
+    // open shutter: screen travel of the centre between shutter open and close, object and camera together
+    float h = 0.5f * u.arc.w;
+    float2 mv = d1_screen(c + vel * h, u.bPos, u.bRight, u.bUp, u.bFwd, hs, u.size.z)
+              - d1_screen(c - vel * h, u.aPos, u.aRight, u.aUp, u.aFwd, hs, u.size.z);
+    float ml = length(mv);
+    float2 along = ml > 1e-4f ? mv / ml : float2(1.0f, 0.0f);
+    float2 across = float2(-along.y, along.x);
+    float coc = u.lens.x * fabs(z - u.lens.y) / z;
+    float blur2 = u.lens.z * u.lens.z + coc * coc * (1.0f / 16.0f);
+    float cap = u.lens.w;
+    float scint = 1.0f - u.emit.w * 0.5f * (1.0f - cos(d1_angle(L)));
+    float gain = p.intensity * u.emit.x * scint * d1_transmit(s0, z, u, mom);
+    float tau = u.ext.x * d1_optical_depth(p.opacity);
+    float rpx = p.radius * u.bg.w * pxPerUnit;
+    float2 corner = float2((vid & 1u) ? 1.0f : -1.0f, (vid & 2u) ? 1.0f : -1.0f);
+    float2 ex;      // quad half extent in pixels along and across the motion
+    if (kind == 3u) {
+        // analytic_orb: the line integral through a ball (or a shell) of emitting gas, softened by the pixel and the lens
+        float b2 = blur2 + ml * ml * (1.0f / 24.0f);
+        float re = min(sqrt(rpx * rpx + 2.0f * b2), cap);
+        float keep = (rpx * rpx) / (re * re);
+        o.q = corner * 1.75f;
+        ex = float2(re * 1.75f);
+        along = float2(1.0f, 0.0f);
+        across = float2(0.0f, 1.0f);
+        o.par = float4(min(shape, 0.94f), 0.22f, clamp(sqrt(b2) / re, 0.02f, 0.5f), 3.0f);
+        o.col = float3(p.col) * (gain * keep);
+        o.dep = float2(tau * keep, z * u.ext.y);
+    } else {
+        // point_splat: a gaussian core of sigma radius / 2 convolved with the pixel, the lens and the shutter, plus a halo
+        float sc = 0.5f * rpx;
+        float sig = min(sqrt(sc * sc + blur2), cap);
+        float sal = min(sqrt(sc * sc + blur2 + ml * ml * (1.0f / 12.0f)), 2.0f * cap);
+        float keep = (sc * sc) / (sig * sal);
+        float hw = clamp(shape * u.emit.z, 0.0f, 0.95f);
+        float hsc = max(u.emit.y, 1.0f);
+        float reach = hw > 0.0f ? 3.0f * hsc : 3.3f;
+        o.q = corner * reach;
+        ex = float2(sal, sig) * reach;
+        o.par = float4(1.0f - hw, hw / (hsc * hsc), 1.0f / (hsc * hsc), 0.0f);
+        o.col = float3(p.col) * (gain * keep);
+        o.dep = float2(tau * keep, z * u.ext.y);
+    }
+    float2 s = s0 + along * (corner.x * ex.x) + across * (corner.y * ex.y);
+    o.position = float4(s / hs, 0.5f, 1.0f);
+    return o;
+}
+
+static inline float d1_point_profile(PointV in)
+{
+    float r2 = dot(in.q, in.q);
+    if (in.par.w > 2.5f) {
+        float s = in.par.x;
+        float solid = sqrt(max(1.0f - r2, 0.0f));
+        float hollow = s > 0.0f ? s * sqrt(max(1.0f - r2 / (s * s), 0.0f)) : 0.0f;
+        // a full ball is denser toward its centre (the chord times a core-weighted density); a shell is the chord alone
+        float body = s > 0.0f ? (solid - hollow) / (1.0f - s) : solid * solid * solid;
+        float edge = 1.0f - smoothstep(1.0f - in.par.z, 1.0f + in.par.z, sqrt(r2));
+        return body * mix(1.0f, edge, 0.35f) + in.par.y * exp(-2.2f * r2);
+    }
+    return in.par.x * exp(-0.5f * r2) + in.par.y * exp(-0.5f * r2 * in.par.z);
+}
+
+fragment float4 d1_point_fs(PointV in [[stage_in]])
+{
+    return float4(in.col * d1_point_profile(in), 0.0f);
+}
+
+// extinction pass: optical depth and its first two depth moments, added per pixel
+fragment float4 d1_point_ext_fs(PointV in [[stage_in]])
+{
+    float t = in.dep.x * d1_point_profile(in);
+    return float4(t, t * in.dep.y, t * in.dep.y * in.dep.y, 0.0f);
+}
+
+// ---- phase_ribbon and filament_arc: one camera-facing strip per primitive
+// Across the strip the picture is the box of the physical half-width convolved with one kernel whose variance is
+// the pixel, the lens and the open shutter (camera travel across the strip, L^2 / 12).  The kernel integrates to
+// one, so a strip thinner than a pixel keeps its light.
+struct CurveV {
+    float4 position [[position]];
+    float3 col;
+    float2 dep;                                  // x = optical depth, y = normalized depth
+    float d [[center_no_perspective]];
+    float w [[center_no_perspective]];
+    float a [[center_no_perspective]];
+};
+
+vertex CurveV d1_curve_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
+                          const device Prim *prims [[buffer(0)]],
+                          constant D1U &u [[buffer(1)]],
+                          texture2d<float> mom [[texture(0)]])
+{
+    Prim p = prims[iid];
+    CurveV o;
+    o.position = float4(0.0f, 0.0f, -1.0f, 1.0f);
+    o.col = float3(0.0f);
+    o.dep = float2(0.0f);
+    o.d = 0.0f; o.w = 0.0f; o.a = 1.0f;
+    bool absorbing = u.ext.w > 1.5f;
+    if (p.radius <= 0.0f || (absorbing ? p.opacity <= 0.0f : p.intensity <= 0.0f)) return o;
+    uint kind = p.tag & 255u;
+    uint k = vid >> 1;
+    float sgn = (vid & 1u) ? 1.0f : -1.0f;
+    float3 c, tang;
+    float half_w, lum;
+    if (kind == 1u) {
+        // the trail is the same primitive at earlier frames: sample k sits (n - 1 - k) strides back on the lattice
+        uint n = max(u.trailSamples, 2u);
+        k = min(k, n - 1u);
+        uint back = ((n - 1u - k) * u.trailStride) % MMOD;
+        uint fk = u.frame >= back ? u.frame - back : u.frame + (MMOD - back);
+        uint P = d1_addmod(p.p0, d1_mulmod(fk, p.dp));
+        uint L = d1_addmod(p.l0, d1_mulmod(fk, p.dl));
+        d1_ribbon(p, P, L, c, tang);
+        float sf = float(k) / float(n - 1u);
+        half_w = p.radius * (0.22f + 0.78f * pow(sf, 1.25f));
+        lum = 0.03f + 0.97f * pow(sf, 1.85f);
+    } else {
+        uint n = max(u.arcSamples, 2u);
+        k = min(k, n - 1u);
+        float uu = float(k) / float(n - 1u);
+        uint P = d1_addmod(p.p0, d1_mulmod(u.frame, p.dp));
+        uint L = d1_addmod(p.l0, d1_mulmod(u.frame, p.dl));
+        d1_arc(p, uu, d1_angle(L), u.arc.x, c, tang);
+        // a pulse of light travels the arc at the primary lattice phase
+        float du = uu - float(P) * (1.0f / 1474560000.0f);
+        du = du - floor(du + 0.5f);
+        float pulse = exp(-(du * du) / max(u.arc.z * u.arc.z, 1e-6f));
+        lum = u.arc.y + (1.0f - u.arc.y) * pulse;
+        half_w = p.radius * (0.30f + 0.70f * sin(PI_F * uu));
+    }
+    float tl = length(tang);
+    half_w *= u.bg.w;
+    if (tl <= 1e-20f || half_w <= 0.0f) return o;
+    float3 relc = c - u.camPos.xyz;
+    float zv = dot(relc, u.fwd.xyz);
+    float3 sd = cross(tang / tl, -relc);
+    float sl = length(sd);
+    if (sl <= 1e-12f) return o;
+    float3 dir = sd / sl;
+    float zc = max(fabs(zv), u.size.z);
+    float pxPerUnit = u.fwd.w / zc;
+    float wpx = half_w * pxPerUnit;
+    float2 hs = u.size.xy * 0.5f;
+    float2 s0 = d1_screen(c, u.camPos, u.right, u.up, u.fwd, hs, u.size.z);
+    float2 s1 = d1_screen(c + dir * (4.0f / pxPerUnit), u.camPos, u.right, u.up, u.fwd, hs, u.size.z);
+    float2 nrm = s1 - s0;
+    float nl = length(nrm);
+    nrm = nl > 1e-5f ? nrm / nl : float2(0.0f);
+    float2 mv = d1_screen(c, u.bPos, u.bRight, u.bUp, u.bFwd, hs, u.size.z) - d1_screen(c, u.aPos, u.aRight, u.aUp, u.aFwd, hs, u.size.z);
+    float lperp = dot(mv, nrm);
+    float coc = u.lens.x * fabs(zc - u.lens.y) / zc;
+    float sig2 = u.lens.z * u.lens.z + coc * coc * (1.0f / 16.0f) + lperp * lperp * (1.0f / 12.0f);
+    float ka = min(sqrt(5.0f * sig2), u.lens.w);
+    float we = wpx + ka;
+    float3 rel = relc + dir * (sgn * we / pxPerUnit);
+    float xv = dot(rel, u.right.xyz), yv = dot(rel, u.up.xyz), z2 = dot(rel, u.fwd.xyz);
+    float nz = u.size.z, fz = u.size.w;
+    o.position = float4(xv * u.right.w, yv * u.up.w, (z2 - nz) * fz / (fz - nz), z2);
+    float fade = smoothstep(nz, 4.0f * nz, zv);
+    o.col = float3(p.col) * (p.intensity * u.emit.x * lum * fade * d1_transmit(s0, zc, u, mom));
+    o.dep = float2(u.ext.x * d1_optical_depth(p.opacity) * fade, zc * u.ext.y);
+    o.d = sgn * we;
+    o.w = wpx;
+    o.a = ka;
+    return o;
+}
+
+static inline float d1_curve_cov(CurveV in)
+{
+    return smoothstep(-in.a, in.a, in.d + in.w) - smoothstep(-in.a, in.a, in.d - in.w);
+}
+
+fragment float4 d1_curve_fs(CurveV in [[stage_in]])
+{
+    return float4(in.col * d1_curve_cov(in), 0.0f);
+}
+
+fragment float4 d1_curve_ext_fs(CurveV in [[stage_in]])
+{
+    float t = in.dep.x * d1_curve_cov(in);
+    return float4(t, t * in.dep.y, t * in.dep.y * in.dep.y, 0.0f);
+}
+
+// ---- boundary read-out for the points mode: the head sample of every primitive with its lattice point
+struct BoundaryPoint { packed_float3 pos; uint p; packed_float3 tang; uint l; };
+
+kernel void d1_boundary(const device Prim *prims [[buffer(0)]],
+                        constant D1U &u [[buffer(1)]],
+                        device BoundaryPoint *out [[buffer(2)]],
+                        uint tid [[thread_position_in_grid]])
+{
+    Prim p = prims[tid];
+    uint kind = p.tag & 255u;
+    uint P = d1_addmod(p.p0, d1_mulmod(u.frame, p.dp));
+    uint L = d1_addmod(p.l0, d1_mulmod(u.frame, p.dl));
+    float3 c, t;
+    if (kind == 1u) d1_ribbon(p, P, L, c, t);
+    else if (kind == 2u) d1_arc(p, 0.5f, d1_angle(L), u.arc.x, c, t);
+    else d1_orbit(p, P, c, t);
+    BoundaryPoint q;
+    q.pos = packed_float3(c);
+    q.p = P;
+    q.tang = packed_float3(t);
+    q.l = L;
+    out[tid] = q;
+}
+
+// ---- post: multi-scale bloom, film curve, display encoding
+struct FsV { float4 position [[position]]; float2 uv; };
+
+vertex FsV d1_fs_vs(uint vid [[vertex_id]])
+{
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    FsV o;
+    o.position = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+    o.uv = float2(p.x, 1.0f - p.y);
+    return o;
+}
+
+static inline float3 d1_finite(float3 c) { return clamp(c, float3(0.0f), float3(60000.0f)); }
+
+// bloom source at half size: the 2 x 2 box of the accumulation buffer, above the threshold
+fragment float4 d1_bright_fs(FsV in [[stage_in]], texture2d<float> hdr [[texture(0)]], constant D1U &u [[buffer(1)]])
+{
+    uint2 hi = uint2(hdr.get_width() - 1, hdr.get_height() - 1);
+    uint2 p = uint2(in.position.xy) * 2u;
+    float3 c = d1_finite(hdr.read(min(p, hi)).rgb) + d1_finite(hdr.read(min(p + uint2(1u, 0u), hi)).rgb)
+             + d1_finite(hdr.read(min(p + uint2(0u, 1u), hi)).rgb) + d1_finite(hdr.read(min(p + uint2(1u, 1u), hi)).rgb);
+    c *= 0.25f;
+    if (u.post.y >= 0.0f) {
+        float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f)) * u.tone.x;
+        c *= clamp((lum - u.post.y) * 0.5f, 0.0f, 1.0f);
+    }
+    return float4(c, 1.0f);
+}
+
+fragment float4 d1_down_fs(FsV in [[stage_in]], texture2d<float> src [[texture(0)]])
+{
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 px = 1.0f / float2(src.get_width(), src.get_height());
+    float3 c = src.sample(s, in.uv).rgb * 4.0f;
+    c += src.sample(s, in.uv + px * float2(-1.0f, -1.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(1.0f, -1.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(-1.0f, 1.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(1.0f, 1.0f)).rgb;
+    return float4(c / 8.0f, 1.0f);
+}
+
+fragment float4 d1_up_fs(FsV in [[stage_in]], texture2d<float> src [[texture(0)]], constant float4 &k [[buffer(2)]])
+{
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 px = 0.5f / float2(src.get_width(), src.get_height());
+    float3 c = src.sample(s, in.uv + px * float2(-2.0f, 0.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(2.0f, 0.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(0.0f, -2.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(0.0f, 2.0f)).rgb;
+    c += src.sample(s, in.uv + px * float2(-1.0f, 1.0f)).rgb * 2.0f;
+    c += src.sample(s, in.uv + px * float2(1.0f, 1.0f)).rgb * 2.0f;
+    c += src.sample(s, in.uv + px * float2(-1.0f, -1.0f)).rgb * 2.0f;
+    c += src.sample(s, in.uv + px * float2(1.0f, -1.0f)).rgb * 2.0f;
+    return float4(c * (k.x / 12.0f), 1.0f);
+}
+
+// the filmic tone curve of the legacy pipeline (aces fit with toe 0.55, shoulder 0.26), slope from the scene
+static inline float3 d1_film_curve(float3 ap1, float slope)
+{
+    const float3x3 AP1_2_AP0 = float3x3(float3(0.6954522414f, 0.0447945634f, -0.0055258826f),
+                                        float3(0.1406786965f, 0.8596711185f, 0.0040252103f),
+                                        float3(0.1638690622f, 0.0955343182f, 1.0015006723f));
+    const float3x3 AP0_2_AP1 = float3x3(float3(1.4514393161f, -0.0765537734f, 0.0083161484f),
+                                        float3(-0.2365107469f, 1.1762296998f, -0.0060324498f),
+                                        float3(-0.2149285693f, -0.0996759264f, 0.9977163014f));
+    const float3 AP1_Y = float3(0.2722287168f, 0.6740817658f, 0.0536895174f);
+    float3 ap0 = AP1_2_AP0 * ap1;
+    float mn = min(ap0.r, min(ap0.g, ap0.b)), mx = max(ap0.r, max(ap0.g, ap0.b));
+    float sat = (max(mx, 1e-10f) - max(mn, 1e-10f)) / max(mx, 1e-2f);
+    float r = ap0.r, g = ap0.g, b = ap0.b;
+    float chroma = sqrt(max(b * (b - g) + g * (g - r) + r * (r - b), 0.0f));
+    float yc = (b + g + r + 1.75f * chroma) / 3.0f;
+    float sx = (sat - 0.4f) / 0.2f;
+    float sg = sx < 0.0f ? -1.0f : 1.0f;
+    float tt = max(1.0f - fabs(0.5f * sx), 0.0f);
+    float sig = (1.0f + sg * (1.0f - tt * tt)) * 0.5f;
+    float glowGain = 0.05f * sig, glowMid = 0.08f;
+    float glow = yc <= (2.0f / 3.0f) * glowMid ? glowGain : (yc >= 2.0f * glowMid ? 0.0f : glowGain * (glowMid / yc - 0.5f));
+    ap0 *= 1.0f + glow;
+    float hue = (ap0.r == ap0.g && ap0.g == ap0.b) ? 0.0f
+              : (180.0f / PI_F) * atan2(sqrt(3.0f) * (ap0.g - ap0.b), 2.0f * ap0.r - ap0.g - ap0.b);
+    if (hue < 0.0f) hue += 360.0f;
+    float ch = hue;
+    if (ch > 180.0f) ch -= 360.0f;
+    float hw = smoothstep(0.0f, 1.0f, 1.0f - fabs(2.0f * ch / 135.0f));
+    hw *= hw;
+    ap0.r += hw * sat * (0.03f - ap0.r) * (1.0f - 0.82f);
+    float3 wc = max(AP0_2_AP1 * ap0, float3(0.0f));
+    wc = mix(float3(dot(wc, AP1_Y)), wc, 0.96f);
+
+    const float toe = 0.55f, shoulder = 0.26f, blackClip = 0.0f, whiteClip = 0.04f;
+    float toeScale = 1.0f + blackClip - toe;
+    float shoulderScale = 1.0f + whiteClip - shoulder;
+    const float inMatch = 0.18f, outMatch = 0.18f;
+    float bt = (outMatch + blackClip) / toeScale - 1.0f;
+    float toeMatch = log10(inMatch) - 0.5f * log((1.0f + bt) / (1.0f - bt)) * (toeScale / slope);
+    float straightMatch = (1.0f - toe) / slope - toeMatch;
+    float shoulderMatch = shoulder / slope - straightMatch;
+    float3 lc = log10(max(wc, float3(1e-10f)));
+    float3 straight = slope * (lc + straightMatch);
+    float3 toeC = (-blackClip) + (2.0f * toeScale) / (1.0f + exp((-2.0f * slope / toeScale) * (lc - toeMatch)));
+    float3 shC = (1.0f + whiteClip) - (2.0f * shoulderScale) / (1.0f + exp((2.0f * slope / shoulderScale) * (lc - shoulderMatch)));
+    toeC = select(straight, toeC, lc < float3(toeMatch));
+    shC = select(straight, shC, lc > float3(shoulderMatch));
+    float3 t = clamp((lc - toeMatch) / (shoulderMatch - toeMatch), 0.0f, 1.0f);
+    t = shoulderMatch < toeMatch ? 1.0f - t : t;
+    t = (3.0f - 2.0f * t) * t * t;
+    float3 tone = mix(toeC, shC, t);
+    tone = mix(float3(dot(tone, AP1_Y)), tone, 0.93f);
+    return max(tone, float3(0.0f));
+}
+
+// agx: log2 encoding over 16.5 stops inside the agx primaries, a sigmoid, the look (contrast power and saturation
+// on the encoded value), and the outset back to display linear
+static inline float3 d1_agx(float3 c, float power, float sat)
+{
+    const float3x3 inset = float3x3(float3(0.842479062253094f, 0.0423282422610123f, 0.0423756549057051f),
+                                    float3(0.0784335999999992f, 0.878468636469772f, 0.0784336f),
+                                    float3(0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f));
+    const float3x3 outset = float3x3(float3(1.19687900512017f, -0.0528968517574562f, -0.0529716355144438f),
+                                     float3(-0.0980208811401368f, 1.15190312990417f, -0.0980434501171241f),
+                                     float3(-0.0990297440797205f, -0.0989611768448433f, 1.15107367264116f));
+    const float minEv = -12.47393f, maxEv = 4.026069f;
+    float3 v = inset * max(c, float3(0.0f));
+    v = clamp(log2(max(v, float3(1e-10f))), minEv, maxEv);
+    v = (v - minEv) / (maxEv - minEv);
+    float3 v2 = v * v, v4 = v2 * v2;
+    v = 15.5f * v4 * v2 - 40.14f * v4 * v + 31.96f * v4 - 6.868f * v2 * v + 0.4298f * v2 + 0.1191f * v - 0.00232f;
+    v = pow(max(v, float3(0.0f)), float3(power));
+    float l = dot(v, float3(0.2126f, 0.7152f, 0.0722f));
+    v = l + sat * (v - l);
+    v = outset * v;
+    return pow(clamp(v, float3(0.0f), float3(1.0f)), float3(2.2f));
+}
+
+static inline float d1_hash12(float2 p)
+{
+    float3 p3 = fract(float3(p.xyx) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fragment float4 d1_tone_fs(FsV in [[stage_in]], texture2d<float> hdr [[texture(0)]], texture2d<float> bloom [[texture(1)]],
+                           texture2d<float> mom [[texture(2)]], constant D1U &u [[buffer(1)]])
+{
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    uint2 hi = uint2(hdr.get_width() - 1, hdr.get_height() - 1);
+    float3 c = d1_finite(hdr.read(min(uint2(in.position.xy), hi)).rgb) + bloom.sample(s, in.uv).rgb * u.post.x;
+    float3 bg = u.bg.rgb;
+    if (u.ext.w > 0.5f) bg *= exp(-mom.sample(s, in.uv).x);
+    c += bg;
+    // vignette: cos^4 of the angle to a corner at radius sqrt(2) for any aspect ratio
+    float asp = u.size.y / u.size.x;
+    float2 q = (in.uv - 0.5f) * float2(1.0f, asp) * (2.0f * 1.41421356f / sqrt(1.0f + asp * asp)) * u.tone.w;
+    float vig = 1.0f / (1.0f + dot(q, q));
+    c *= u.tone.x * vig * vig;
+    float3 lin;
+    if (u.post.z > 0.0f) {
+        lin = d1_agx(c, u.post.z, u.tone.z);
+    } else {
+        const float3x3 sRGB_2_AP1 = float3x3(float3(0.61319f, 0.07021f, 0.02062f),
+                                             float3(0.33951f, 0.91634f, 0.10957f),
+                                             float3(0.04737f, 0.01345f, 0.86961f));
+        const float3x3 AP1_2_sRGB = float3x3(float3(1.70505f, -0.13026f, -0.02400f),
+                                             float3(-0.62179f, 1.14080f, -0.12897f),
+                                             float3(-0.08326f, -0.01055f, 1.15297f));
+        const float3 AP1_Y = float3(0.2722287168f, 0.6740817658f, 0.0536895174f);
+        float3 ap1 = sRGB_2_AP1 * c;
+        ap1 = max(mix(float3(dot(ap1, AP1_Y)), ap1, u.tone.z), float3(0.0f));
+        lin = clamp(AP1_2_sRGB * d1_film_curve(ap1, u.tone.y), 0.0f, 1.0f);
+    }
+    float3 lo = lin * 12.92f;
+    float3 hi3 = 1.055f * pow(lin, float3(1.0f / 2.4f)) - 0.055f;
+    float3 srgb = select(hi3, lo, lin <= float3(0.0031308f));
+    float dither = (d1_hash12(in.position.xy) - 0.5f) * u.post.w;
+    return float4(clamp(srgb + dither, 0.0f, 1.0f), 1.0f);
+}
+)METAL";
+
 // ------------------------------------------------------------------ host helpers
 static double now_s() {
     static mach_timebase_info_data_t tb;
@@ -1247,6 +1844,11 @@ struct Args {
     float lensKernel = 1.0f;                        // for tests: a factor on what the layer's pixel adds to the pixel kernel
     float lensRound = 1.0f;                         // for tests: the variance (px^2) Unreal's own half-size gather is taken to add
     float bloomW[9] = {0.0f, 0.0f, 0.3465f, 0.069f, 0.069f, 0.1176f, 0.0f, 0.066f, 0.127f};
+    // drsp1: the options given on the command line take the place of the pack's sealed look
+    std::set<std::string> given;
+    std::string tonemap = "aces";
+    float halo = 1.0f, haloScale = 4.5f, extinction = 1.0f, scint = 0.0f, splatScale = 1.0f, contrast = 1.0f;
+    int accum = 32, bgra = 0;
 };
 
 static const int RING_SEG = 400;                 // segments per core ring
@@ -1313,20 +1915,709 @@ static void fill_stage(const Consts &c, const RingModes &rm, const Camera &cam, 
     su->params = simd_make_float4(-1.30f, a.glassLit, a.groundGain, 1.0f);
 }
 
+
+// ------------------------------------------------------------------ drsp1 host
+struct D1Prim { float pos[3], radius, a[3], intensity, b[3], opacity, col[3]; uint32_t tag, p0, l0, dp, dl; };
+static_assert(sizeof(D1Prim) == DRSP1_RECORD_BYTES, "drsp1 primitive is 80 bytes");
+
+struct D1U {
+    simd_float4 camPos, right, up, fwd;
+    simd_float4 aPos, aRight, aUp, aFwd, bPos, bRight, bUp, bFwd;
+    simd_float4 size, lens, emit, ext, arc, tone, post, bg;
+    uint32_t frame, trailStride, trailSamples, arcSamples;
+};
+static_assert(sizeof(D1U) == 336, "drsp1 uniform block is 336 bytes");
+
+struct D1BoundaryPoint { float pos[3]; uint32_t p; float tang[3]; uint32_t l; };
+
+struct D1Look {
+    double exposure = 1.0, slope = 0.88, saturation = 1.0, vignette = 0.22, bloom = 0.10, bloomThr = -1.0;
+    double pixelSigma = 0.5, kernelCap = 96.0, haloScale = 4.5, haloGain = 1.0, extinction = 1.0, scint = 0.0;
+    double arcTurns = 3.0, arcFloor = 0.35, arcPulse = 0.07, shutter = 0.25, lens = 1.0, agxContrast = 1.0;
+    double bg[3] = {0.0, 0.0, 0.0};
+    int agx = 0;
+    std::vector<std::pair<double, double>> lobes;
+};
+
+struct D1Pack {
+    std::vector<uint8_t> consts, stream, seal, cam;
+    drsp1_header_t hdr{};
+    uint64_t n = 0, first[4] = {0, 0, 0, 0};
+    const D1Prim *prims = nullptr;
+    const Camera *cams = nullptr;
+    int nCam = 0, trailStride = 1;
+    double clipNear = 0.02, clipFar = 400.0;
+    D1Look look;
+    bool sealPresent = false, anyOpacity = false;
+    int sealStatus = DRSP1_STATE_MISMATCH;
+    double sealMs = 0.0;
+    std::string sealSha, streamSha;
+};
+
+static bool file_exists(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (f) fclose(f);
+    return f != nullptr;
+}
+
+// scene protocol named by consts.json; a pack without the key is the legacy loop
+static std::string scene_protocol(const std::string &dir) {
+    NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir + "/consts.json").c_str()]];
+    if (!d) { fprintf(stderr, "no consts.json in %s\n", dir.c_str()); exit(2); }
+    id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![j isKindOfClass:[NSDictionary class]]) { fprintf(stderr, "consts.json is not an object\n"); exit(2); }
+    id p = ((NSDictionary *)j)[@"protocol"];
+    if (!p) return "aquarius-legacy";
+    return [p isKindOfClass:[NSString class]] ? std::string([(NSString *)p UTF8String]) : std::string("nonconforming");
+}
+
+static int d1_refuse(const char *status, const char *reason) {
+    printf("{\"protocol\": \"drsp1\", \"status\": \"%s\", \"reason\": \"%s\"}\n", status, reason);
+    fprintf(stderr, "drsp1 pack refused (%s): %s\n", status, reason);
+    return 3;
+}
+
+// 224-byte imp-9 seal of (consts.json, drsp1_primitives.bin): the c11 kernel's carrier terms add in any order, so
+// the ranges run across the cores
+static int d1_seal_status(const std::vector<uint8_t> &consts, const std::vector<uint8_t> &stream,
+                          const std::vector<uint8_t> &seal, bool present, uint8_t expected[DRSP1_SEAL_BYTES]) {
+    drsp1_span_t parts[2] = {{consts.data(), consts.size()}, {stream.data(), stream.size()}};
+    drsp1_seal_keys_t keys;
+    drsp1_seal_keys(drsp1_default_seal_key, DRSP1_SEAL_DOMAIN, &keys);
+    uint64_t nbytes = drsp1_seal_payload_bytes(parts, 2), count = drsp1_seal_carrier_count(nbytes);
+    const size_t chunks = 96;
+    std::vector<uint64_t> lo(chunks, 0), hi(chunks, 0);
+    uint64_t *plo = lo.data(), *phi = hi.data();
+    const drsp1_span_t *pp = parts;
+    const drsp1_seal_keys_t *pk = &keys;
+    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        uint64_t s[2] = {0, 0};
+        drsp1_seal_terms(pk, pp, 2, count * i / chunks, count * (i + 1) / chunks, s);
+        plo[i] = s[0];
+        phi[i] = s[1];
+    });
+    uint64_t sum[2] = {0, 0};
+    for (size_t i = 0; i < chunks; ++i) { sum[0] += lo[i]; sum[1] += hi[i]; }
+    drsp1_seal_finish(&keys, 1, nbytes, sum, expected);
+    return drsp1_seal_compare_224(present ? seal.data() : nullptr, present ? seal.size() : 0, expected);
+}
+
+static double d1_num(NSDictionary *j, NSString *key, double dflt) {
+    id v = j[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : dflt;
+}
+
+// loads and admits a drsp1 pack: stream validation, then the seal; zero is returned only for a verified pack
+static int d1_load(const std::string &dir, const std::string &cut, D1Pack &pk) {
+    pk.consts = read_file(dir + "/consts.json");
+    std::string sp = dir + "/drsp1_primitives.bin";
+    if (!file_exists(sp)) return d1_refuse("state_mismatch", "drsp1_primitives.bin is absent");
+    pk.stream = read_file(sp);
+    uint64_t at = 0;
+    int vrc = drsp1_pack_validate(pk.stream.data(), pk.stream.size(), &pk.hdr, &at);
+    if (vrc != DRSP1_CONFORMING) return d1_refuse("nonconforming_peer", drsp1_reason(vrc));
+    pk.n = pk.hdr.count;
+    uint64_t run = 0;
+    for (int k = 0; k < 4; ++k) { pk.first[k] = run; run += pk.hdr.kind_count[k]; }
+    pk.prims = (const D1Prim *)(pk.stream.data() + DRSP1_HEADER_BYTES);
+    pk.sealPresent = file_exists(dir + "/seal224.bin");
+    if (pk.sealPresent) pk.seal = read_file(dir + "/seal224.bin");
+    uint8_t expected[DRSP1_SEAL_BYTES];
+    double t0 = now_s();
+    pk.sealStatus = d1_seal_status(pk.consts, pk.stream, pk.seal, pk.sealPresent, expected);
+    pk.sealMs = (now_s() - t0) * 1e3;
+    if (pk.sealStatus != DRSP1_VERIFIED)
+        return d1_refuse(drsp1_status_name(pk.sealStatus), "224-byte imp-9 scene seal");
+    pk.sealSha = sha256_hex(pk.seal.data(), pk.seal.size());
+    pk.streamSha = sha256_hex(pk.stream.data(), pk.stream.size());
+    for (uint64_t i = 0; i < pk.n && !pk.anyOpacity; ++i) pk.anyOpacity = pk.prims[i].opacity > 0.0f;
+
+    NSData *d = [NSData dataWithBytes:pk.consts.data() length:pk.consts.size()];
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![j isKindOfClass:[NSDictionary class]]) return d1_refuse("nonconforming_peer", "consts.json");
+    if ((uint32_t)d1_num(j, @"lattice_modulus", 0) != DRSP1_LATTICE_MODULUS) return d1_refuse("nonconforming_peer", "lattice modulus in consts.json");
+    if ((uint64_t)d1_num(j, @"n_primitives", -1) != pk.n) return d1_refuse("state_mismatch", "n_primitives differs from the stream header");
+    pk.trailStride = std::max(1, (int)d1_num(j, @"trail_stride", 1));
+    NSArray *clip = j[@"clip"];
+    if ([clip isKindOfClass:[NSArray class]] && clip.count == 2) { pk.clipNear = [clip[0] doubleValue]; pk.clipFar = [clip[1] doubleValue]; }
+    NSDictionary *lk = j[@"look"];
+    if ([lk isKindOfClass:[NSDictionary class]]) {
+        D1Look &l = pk.look;
+        l.exposure = d1_num(lk, @"exposure", l.exposure); l.slope = d1_num(lk, @"slope", l.slope);
+        l.saturation = d1_num(lk, @"saturation", l.saturation); l.vignette = d1_num(lk, @"vignette", l.vignette);
+        l.bloom = d1_num(lk, @"bloom", l.bloom); l.bloomThr = d1_num(lk, @"bloom_threshold", l.bloomThr);
+        l.pixelSigma = d1_num(lk, @"pixel_sigma", l.pixelSigma); l.kernelCap = d1_num(lk, @"kernel_cap", l.kernelCap);
+        l.haloScale = d1_num(lk, @"halo_scale", l.haloScale); l.haloGain = d1_num(lk, @"halo_gain", l.haloGain);
+        l.extinction = d1_num(lk, @"extinction", l.extinction); l.scint = d1_num(lk, @"scintillation", l.scint);
+        l.arcTurns = d1_num(lk, @"arc_turns", l.arcTurns); l.arcFloor = d1_num(lk, @"arc_floor", l.arcFloor);
+        l.shutter = d1_num(lk, @"shutter", l.shutter); l.lens = d1_num(lk, @"lens", l.lens);
+        l.arcPulse = d1_num(lk, @"arc_pulse", l.arcPulse); l.agxContrast = d1_num(lk, @"agx_contrast", l.agxContrast);
+        id tm = lk[@"tonemap"];
+        l.agx = [tm isKindOfClass:[NSString class]] && [(NSString *)tm isEqualToString:@"agx"];
+        NSArray *bg = lk[@"background"];
+        if ([bg isKindOfClass:[NSArray class]] && bg.count == 3) for (int i = 0; i < 3; ++i) l.bg[i] = [bg[i] doubleValue];
+        NSArray *lobes = lk[@"bloom_lobes"];
+        if ([lobes isKindOfClass:[NSArray class]])
+            for (NSArray *lb in lobes)
+                if ([lb isKindOfClass:[NSArray class]] && lb.count == 2) l.lobes.push_back({[lb[0] doubleValue], [lb[1] doubleValue]});
+    }
+    if (pk.look.lobes.empty()) pk.look.lobes = {{0.002, 0.34}, {0.006, 0.26}, {0.018, 0.20}, {0.055, 0.13}, {0.16, 0.07}};
+    std::string cp = dir + "/camera_" + cut + ".bin";
+    if (!file_exists(cp)) return d1_refuse("state_mismatch", "camera track of the requested cut is absent");
+    pk.cam = read_file(cp);
+    pk.cams = (const Camera *)pk.cam.data();
+    pk.nCam = (int)(pk.cam.size() / sizeof(Camera));
+    if (pk.nCam < 1) return d1_refuse("nonconforming_peer", "camera track holds zero records");
+    return 0;
+}
+
+// look of the frame: the sealed look of the pack, with every flag given on the command line taking its place
+static D1Look d1_look(const D1Pack &pk, const Args &a) {
+    D1Look l = pk.look;
+    auto has = [&](const char *k) { return a.given.count(k) != 0; };
+    if (has("--exposure")) l.exposure = a.exposure;
+    if (has("--slope")) l.slope = a.slope;
+    if (has("--sat")) l.saturation = a.sat;
+    if (has("--vignette")) l.vignette = a.vignette;
+    if (has("--bloom")) l.bloom = a.bloom;
+    if (has("--bloom-thr")) l.bloomThr = a.bloomThr;
+    if (has("--soft")) l.pixelSigma = a.soft;
+    if (has("--kernel-cap")) l.kernelCap = a.kernelCap;
+    if (has("--shutter")) l.shutter = a.shutter;
+    if (has("--lens")) l.lens = a.lensOn;
+    if (has("--halo")) l.haloGain = a.halo;
+    if (has("--halo-scale")) l.haloScale = a.haloScale;
+    if (has("--extinction")) l.extinction = a.extinction;
+    if (has("--scintillation")) l.scint = a.scint;
+    if (has("--tonemap")) l.agx = a.tonemap == "agx";
+    if (has("--contrast")) l.agxContrast = a.contrast;
+    return l;
+}
+
+// one uniform block: the camera of frame f (and its shutter neighbours) at a target of W x H pixels
+static void d1_fill(const D1Pack &pk, const D1Look &l, const Args &a, int f, int W, int H, float extMode, D1U *u) {
+    auto camAt = [&](int i) -> const Camera & { return pk.cams[std::max(0, std::min(pk.nCam - 1, i))]; };
+    const Camera &cam = camAt(f);
+    double thx = (cam.fbw * 0.5) / cam.lens, thy = thx * (double)H / (double)W;
+    auto set = [&](const Camera &c, simd_float4 *P, simd_float4 *R, simd_float4 *U, simd_float4 *F, double fw) {
+        *P = simd_make_float4((float)c.pos[0], (float)c.pos[1], (float)c.pos[2], 0);
+        *R = simd_make_float4((float)c.right[0], (float)c.right[1], (float)c.right[2], (float)(1.0 / thx));
+        *U = simd_make_float4((float)c.up[0], (float)c.up[1], (float)c.up[2], (float)(1.0 / thy));
+        *F = simd_make_float4((float)c.fwd[0], (float)c.fwd[1], (float)c.fwd[2], (float)fw);
+    };
+    auto mix = [&](const Camera &o, double h) {
+        Camera m = cam;
+        double lf = 0, lr = 0, lu = 0;
+        for (int i = 0; i < 3; ++i) {
+            m.pos[i] = cam.pos[i] + h * (o.pos[i] - cam.pos[i]);
+            m.fwd[i] = cam.fwd[i] + h * (o.fwd[i] - cam.fwd[i]); lf += m.fwd[i] * m.fwd[i];
+            m.right[i] = cam.right[i] + h * (o.right[i] - cam.right[i]); lr += m.right[i] * m.right[i];
+            m.up[i] = cam.up[i] + h * (o.up[i] - cam.up[i]); lu += m.up[i] * m.up[i];
+        }
+        for (int i = 0; i < 3; ++i) { m.fwd[i] /= sqrt(lf); m.right[i] /= sqrt(lr); m.up[i] /= sqrt(lu); }
+        return m;
+    };
+    double pxUnit = W / (2.0 * thx);
+    set(cam, &u->camPos, &u->right, &u->up, &u->fwd, pxUnit);
+    Camera ca = mix(camAt(f - 1), 0.5 * l.shutter), cb = mix(camAt(f + 1), 0.5 * l.shutter);
+    set(ca, &u->aPos, &u->aRight, &u->aUp, &u->aFwd, pxUnit);
+    set(cb, &u->bPos, &u->bRight, &u->bUp, &u->bFwd, pxUnit);
+    u->size = simd_make_float4((float)W, (float)H, (float)pk.clipNear, (float)pk.clipFar);
+    double fm = cam.lens / 1000.0, coc = 0.0;
+    if (l.lens > 0.0 && cam.fstop > 0.0 && cam.focus > fm)
+        coc = l.lens * a.lensScale * fm * fm / (cam.fstop * (cam.focus - fm)) / (cam.fbw / 1000.0) * W;
+    u->lens = simd_make_float4((float)coc, (float)cam.focus, (float)l.pixelSigma, (float)l.kernelCap);
+    u->emit = simd_make_float4(a.given.count("--gain") ? a.gain : 1.0f, (float)l.haloScale, (float)l.haloGain, (float)l.scint);
+    u->ext = simd_make_float4((float)l.extinction, (float)(1.0 / (2.5 * std::max(cam.focus, 1e-6))), 0.03f, extMode);
+    u->arc = simd_make_float4((float)l.arcTurns, (float)l.arcFloor, (float)l.arcPulse, (float)l.shutter);
+    u->tone = simd_make_float4((float)l.exposure, (float)l.slope, (float)l.saturation, (float)l.vignette);
+    u->post = simd_make_float4((float)l.bloom, (float)l.bloomThr, l.agx ? (float)std::max(l.agxContrast, 1e-3) : 0.0f,
+                               a.given.count("--grain") ? a.grain : (1.0f / 255.0f));
+    u->bg = simd_make_float4((float)l.bg[0], (float)l.bg[1], (float)l.bg[2], a.splatScale);
+    u->frame = (uint32_t)(((long long)f % (long long)DRSP1_LATTICE_MODULUS + DRSP1_LATTICE_MODULUS) % DRSP1_LATTICE_MODULUS);
+    u->trailStride = (uint32_t)pk.trailStride;
+    u->trailSamples = pk.hdr.trail_samples;
+    u->arcSamples = pk.hdr.arc_samples;
+}
+
+struct D1Stats { double black, white, saturated, meanLuma, p50, p99; };
+
+// picture statistics of the 8-bit frame: share of near-black pixels, of blown-out pixels, and the luma spread
+static D1Stats d1_stats(const uint8_t *bgra, size_t pixels) {
+    size_t black = 0, white = 0, sat = 0, hist[256] = {0};
+    double sum = 0.0;
+    for (size_t i = 0; i < pixels; ++i) {
+        unsigned b = bgra[4 * i], g = bgra[4 * i + 1], r = bgra[4 * i + 2];
+        unsigned mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+        unsigned y = (54u * r + 183u * g + 19u * b + 128u) >> 8;
+        black += mx <= 3u;
+        white += mn >= 250u;
+        sat += mx == 255u;
+        hist[y] += 1;
+        sum += y;
+    }
+    auto pct = [&](double q) { size_t acc = 0, lim = (size_t)(q * pixels); for (int v = 0; v < 256; ++v) { acc += hist[v]; if (acc > lim) return (double)v / 255.0; } return 1.0; };
+    double n = (double)std::max<size_t>(pixels, 1);
+    return {black / n, white / n, sat / n, sum / n / 255.0, pct(0.50), pct(0.99)};
+}
+
+static int d1_main(Args &a) {
+    D1Pack pk;
+    int rc = d1_load(a.state, a.cut, pk);
+    if (rc) return rc;
+    if (a.mode != "gates" && a.mode != "frames" && a.mode != "film" && a.mode != "points") {
+        fprintf(stderr, "mode %s belongs to the aquarius-legacy protocol; drsp1 packs run gates, frames, film and points\n", a.mode.c_str());
+        return 2;
+    }
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { fprintf(stderr, "no Metal device\n"); return 2; }
+    NSError *err = nil;
+    MTLCompileOptions *opt = [MTLCompileOptions new];
+    opt.mathMode = MTLMathModeSafe;
+    std::string specSha = sha256_hex(kDrsp1Body, strlen(kDrsp1Body));
+    double tc0 = now_s();
+    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kDrsp1Body] options:opt error:&err];
+    if (!lib) { fprintf(stderr, "metal compile failed: %s\n", err.localizedDescription.UTF8String); return 1; }
+    auto computePipe = [&](NSString *name) {
+        NSError *e = nil;
+        id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
+        if (!p) { fprintf(stderr, "compute pipeline %s: %s\n", name.UTF8String, e.localizedDescription.UTF8String); exit(1); }
+        return p;
+    };
+    id<MTLComputePipelineState> advPipe = computePipe(@"d1_advance"), cmpPipe = computePipe(@"d1_compose"), bndPipe = computePipe(@"d1_boundary");
+    double compileS = now_s() - tc0;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    const size_t nRec = (size_t)pk.n;
+    id<MTLBuffer> primBuf = [device newBufferWithBytes:pk.prims length:std::max<size_t>(nRec, 1) * sizeof(D1Prim) options:MTLResourceStorageModeShared];
+    const uint32_t M = DRSP1_LATTICE_MODULUS;
+    [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:a.out.c_str()] withIntermediateDirectories:YES attributes:nil error:nil];
+    char kinds[160];
+    snprintf(kinds, sizeof(kinds), "{\"point_splat\": %llu, \"phase_ribbon\": %llu, \"filament_arc\": %llu, \"analytic_orb\": %llu}",
+             (unsigned long long)pk.hdr.kind_count[0], (unsigned long long)pk.hdr.kind_count[1],
+             (unsigned long long)pk.hdr.kind_count[2], (unsigned long long)pk.hdr.kind_count[3]);
+
+    if (a.mode == "gates") {
+        // The interior maps on the integer state, on the GPU: one frame adds (dp, dl) to every primitive.
+        std::vector<uint32_t> init(nRec * 2);
+        size_t movers = 0;
+        for (size_t i = 0; i < nRec; ++i) {
+            init[2 * i] = pk.prims[i].p0;
+            init[2 * i + 1] = pk.prims[i].l0;
+            movers += (pk.prims[i].dp | pk.prims[i].dl) != 0u;
+        }
+        size_t stBytes = std::max<size_t>(init.size(), 2) * 4;
+        id<MTLBuffer> stBuf = [device newBufferWithBytes:init.data() length:stBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> jmpBuf = [device newBufferWithLength:stBytes options:MTLResourceStorageModeShared];
+        auto run = [&](id<MTLComputePipelineState> pipe, id<MTLBuffer> target, uint32_t word, int count) {
+            double g = 0;
+            for (int done = 0; done < count;) {
+                int batch = std::min(100, count - done);
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                [ce setComputePipelineState:pipe];
+                [ce setBuffer:target offset:0 atIndex:0];
+                [ce setBuffer:primBuf offset:0 atIndex:1];
+                [ce setBytes:&word length:sizeof(word) atIndex:2];
+                for (int b = 0; b < batch; ++b)
+                    [ce dispatchThreads:MTLSizeMake(nRec, 1, 1) threadsPerThreadgroup:MTLSizeMake(pipe.threadExecutionWidth, 1, 1)];
+                [ce endEncoding];
+                [cmd commit]; [cmd waitUntilCompleted];
+                g += (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
+                done += batch;
+            }
+            return g;
+        };
+        auto differ = [&](id<MTLBuffer> buf, const std::vector<uint32_t> &ref) {
+            const uint32_t *st = (const uint32_t *)buf.contents;
+            size_t bad = 0;
+            for (size_t i = 0; i < ref.size(); ++i) bad += st[i] != ref[i];
+            return bad;
+        };
+        std::vector<uint32_t> direct(init.size());
+        std::string s0 = sha256_hex(init.data(), init.size() * 4), midSha, endSha;
+        // composition: f single steps on the gpu equal the c11 kernel's direct map and the gpu's own o(1) jump
+        size_t compBad = 0, jumpBad = 0;
+        int at = 0;
+        double fwdMs = 0;
+        const int marks[] = {1, 37, 450, 899, 900, 1800};
+        for (int m : marks) {
+            fwdMs += run(advPipe, stBuf, 0u, m - at);
+            at = m;
+            drsp1_lattice_compose(direct.data(), (const drsp1_primitive_t *)pk.prims, nRec, (uint64_t)m);
+            compBad += differ(stBuf, direct);
+            run(cmpPipe, jmpBuf, (uint32_t)m, 1);
+            jumpBad += differ(jmpBuf, direct);
+            if (m == 450) midSha = sha256_hex(stBuf.contents, init.size() * 4);
+            if (m == 1800) endSha = sha256_hex(stBuf.contents, init.size() * 4);
+        }
+        double revMs = run(advPipe, stBuf, 1u, 1800);                 // uncompute all 1800 steps
+        size_t uncBad = differ(stBuf, init);
+        // period closure through the o(1) jump: frame m is the start, and frame m + 37 is frame 37
+        run(cmpPipe, jmpBuf, 0u, 1);                                  // the host reduces the frame index m to zero
+        size_t periodBad = differ(jmpBuf, init);
+        drsp1_lattice_compose(direct.data(), (const drsp1_primitive_t *)pk.prims, nRec, (uint64_t)M + 37u);
+        run(cmpPipe, jmpBuf, 37u, 1);
+        periodBad += differ(jmpBuf, direct);
+        // negative control: one flipped payload bit is refused by the seal
+        std::vector<uint8_t> flipped = pk.stream;
+        uint8_t expected[DRSP1_SEAL_BYTES];
+        flipped[flipped.size() / 2] ^= 0x04;
+        int ncStatus = d1_seal_status(pk.consts, flipped, pk.seal, true, expected);
+        // release 6 kernels on the scene's own lattice phases
+        double r6DftErr = 0.0, r6ScaleGain = 0.0, r6VarGain = 0.0;
+        uint64_t r6DftRmuls = 0, sceneDftRmuls = 0;
+        int r6DftRc = c95_good_thomas_dft_verify(&r6DftErr, &r6DftRmuls);
+        int r6EntRc = c95_entropy_stratification_verify(&r6ScaleGain, &r6VarGain);
+        const int axes840[4] = {3, 5, 7, 8};
+        std::vector<double> phaseIn(840 * 2, 0.0), phaseOut(840 * 2, 0.0), samplePts(840, 0.0), sampleMass(840, 1.0 / 840.0);
+        for (size_t i = 0; i < 840 && i < nRec; ++i) {
+            phaseIn[2 * i] = (double)pk.prims[i].p0 / (double)M;
+            phaseIn[2 * i + 1] = (double)pk.prims[i].l0 / (double)M;
+            samplePts[i] = phaseIn[2 * i];
+        }
+        int sceneDftRc = c95_good_thomas_dft_4axes_f64(axes840, phaseIn.data(), phaseOut.data(), &sceneDftRmuls);
+        double sceneScaleGain = c95_entropy_stratification_scale_gain(samplePts.data(), sampleMass.data(), 840u, 1.0 / 64.0);
+        bool r6Ok = r6DftRc == 0 && r6EntRc == 0 && sceneDftRc == 0 && sceneScaleGain >= -1e-12 && sceneScaleGain <= 1.0 + 1e-12;
+        bool ok = !compBad && !jumpBad && !uncBad && !periodBad && ncStatus == DRSP1_ALTERED && r6Ok;
+        printf("{\"gate\": \"interior maps on the integer state\", \"protocol\": \"drsp1\", \"device\": \"%s\", \"lattice_modulus\": %u,\n"
+               " \"primitives\": %zu, \"kind_counts\": %s, \"primitives_with_phase_motion\": %zu, \"state_words\": %zu,\n"
+               " \"seal224\": \"%s\", \"seal224_sha256\": \"%s\", \"seal_verify_ms\": %.3f, \"negative_control_flipped_bit\": \"%s\",\n"
+               " \"stream_sha256\": \"%s\",\n"
+               " \"state_sha256_frame_0\": \"%s\",\n \"state_sha256_frame_450\": \"%s\",\n \"state_sha256_frame_1800\": \"%s\",\n"
+               " \"composition_mismatches_at_frames_1_37_450_899_900_1800\": %zu,\n \"gpu_jump_mismatches_at_those_frames\": %zu,\n"
+               " \"period_closure_mismatches_at_frames_m_and_m_plus_37\": %zu,\n \"uncompute_residual_after_1800_reverse_steps\": %zu,\n"
+               " \"forward_steps\": 1800, \"forward_gpu_ms\": %.3f, \"reverse_steps\": 1800, \"reverse_gpu_ms\": %.3f,\n"
+               " \"r6_good_thomas_dft_max_err\": %.3e, \"r6_good_thomas_dft_rmuls\": %llu, \"r6_scene_dft_rmuls\": %llu,\n"
+               " \"r6_entropy_scale_gain\": %.6f, \"r6_scene_scale_gain\": %.6f, \"r6_var_gain\": %.4f, \"r6_kernels_ok\": %s,\n"
+               " \"erased_bits_in_interior\": 0, \"status\": \"%s\"}\n",
+               device.name.UTF8String, M, nRec, kinds, movers, init.size(), drsp1_status_name(pk.sealStatus), pk.sealSha.c_str(), pk.sealMs,
+               drsp1_status_name(ncStatus), pk.streamSha.c_str(), s0.c_str(), midSha.c_str(), endSha.c_str(), compBad, jumpBad, periodBad, uncBad,
+               fwdMs, revMs, r6DftErr, (unsigned long long)r6DftRmuls, (unsigned long long)sceneDftRmuls, r6ScaleGain, sceneScaleGain, r6VarGain,
+               r6Ok ? "true" : "false", ok ? "verified" : "state_mismatch");
+        return ok ? 0 : 1;
+    }
+
+    D1Look look = d1_look(pk, a);
+    int W = a.width, H = a.height;
+
+    if (a.mode == "points") {
+        id<MTLBuffer> outBuf = [device newBufferWithLength:std::max<size_t>(nRec, 1) * sizeof(D1BoundaryPoint) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> uBuf = [device newBufferWithLength:sizeof(D1U) options:MTLResourceStorageModeShared];
+        for (int f : a.frames) {
+            if (f < 0) continue;
+            d1_fill(pk, look, a, f, W, H, 0.0f, (D1U *)uBuf.contents);
+            std::vector<double> gpu;
+            for (int r = 0; r < std::max(1, a.repeat); ++r) {
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                [ce setComputePipelineState:bndPipe];
+                [ce setBuffer:primBuf offset:0 atIndex:0];
+                [ce setBuffer:uBuf offset:0 atIndex:1];
+                [ce setBuffer:outBuf offset:0 atIndex:2];
+                [ce dispatchThreads:MTLSizeMake(nRec, 1, 1) threadsPerThreadgroup:MTLSizeMake(bndPipe.threadExecutionWidth, 1, 1)];
+                [ce endEncoding];
+                [cmd commit]; [cmd waitUntilCompleted];
+                gpu.push_back((cmd.GPUEndTime - cmd.GPUStartTime) * 1e3);
+            }
+            std::sort(gpu.begin(), gpu.end());
+            const D1BoundaryPoint *bp = (const D1BoundaryPoint *)outBuf.contents;
+            std::vector<uint32_t> lattice(nRec * 2);
+            for (size_t i = 0; i < nRec; ++i) { lattice[2 * i] = bp[i].p; lattice[2 * i + 1] = bp[i].l; }
+            char name[512]; snprintf(name, sizeof(name), "%s/points_%04d.bin", a.out.c_str(), f);
+            FILE *fo = fopen(name, "wb");
+            if (fo) { fwrite(outBuf.contents, sizeof(D1BoundaryPoint), nRec, fo); fclose(fo); }
+            printf("{\"protocol\": \"drsp1\", \"frame\": %d, \"points\": %zu, \"boundary_gpu_ms_median\": %.4f, \"boundary_gpu_ms_min\": %.4f, \"runs\": %zu, "
+                   "\"lattice_sha256\": \"%s\", \"sha256\": \"%s\"}\n",
+                   f, nRec, gpu[gpu.size() / 2], gpu[0], gpu.size(), sha256_hex(lattice.data(), lattice.size() * 4).c_str(),
+                   sha256_hex(outBuf.contents, nRec * sizeof(D1BoundaryPoint)).c_str());
+        }
+        return 0;
+    }
+
+    // ---------------------------------------------------------- render pipelines
+    MTLPixelFormat hdrFmt = MTLPixelFormatRGBA16Float;
+    MTLPixelFormat accFmt = a.accum == 16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
+    auto makeTex = [&](int w, int h, MTLPixelFormat fmt, bool shared) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:std::max(1, w) height:std::max(1, h) mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = shared ? MTLStorageModeShared : MTLStorageModePrivate;
+        return [device newTextureWithDescriptor:td];
+    };
+    auto makePipe = [&](NSString *vs, NSString *fs, MTLPixelFormat fmt, int blend) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:vs];
+        pd.fragmentFunction = [lib newFunctionWithName:fs];
+        pd.colorAttachments[0].pixelFormat = fmt;
+        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+        if (blend) { ca.blendingEnabled = YES; ca.rgbBlendOperation = MTLBlendOperationAdd; ca.alphaBlendOperation = MTLBlendOperationAdd; }
+        if (blend == 1) {           // additive: light adds, in any order
+            ca.sourceRGBBlendFactor = MTLBlendFactorOne; ca.destinationRGBBlendFactor = MTLBlendFactorOne;
+            ca.sourceAlphaBlendFactor = MTLBlendFactorOne; ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        } else if (blend == 2) {    // weighted accumulate: dst * constant + src
+            ca.sourceRGBBlendFactor = MTLBlendFactorOne; ca.destinationRGBBlendFactor = MTLBlendFactorBlendColor;
+            ca.sourceAlphaBlendFactor = MTLBlendFactorZero; ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        }
+        NSError *e = nil;
+        id<MTLRenderPipelineState> pp = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+        if (!pp) { fprintf(stderr, "render pipeline %s: %s\n", fs.UTF8String, e.localizedDescription.UTF8String); exit(1); }
+        return pp;
+    };
+    const int MW = std::max(1, W / 4), MH = std::max(1, H / 4);       // extinction moments at a quarter of the size
+    id<MTLTexture> accTex = makeTex(W, H, accFmt, false);
+    id<MTLTexture> momTex = makeTex(MW, MH, hdrFmt, false);
+    id<MTLTexture> restTex = makeTex(1, 1, hdrFmt, false);            // bound where the extinction pass reads nothing
+    id<MTLTexture> ldrTex = makeTex(W, H, MTLPixelFormatBGRA8Unorm, true);
+    int NB = (int)floor(log2((double)std::min(W, H))) - 2;
+    NB = std::max(3, std::min(12, NB));
+    std::vector<id<MTLTexture>> bl(NB);
+    for (int i = 0; i < NB; ++i) bl[i] = makeTex(W >> (i + 1), H >> (i + 1), hdrFmt, false);
+    // bloom lobes are radii in units of the picture height, so the same look holds at every size: each lobe's
+    // weight is shared between the two pyramid levels whose footprints bracket its radius
+    std::vector<float> bloomW(NB, 0.0f);
+    for (auto &lb : look.lobes) {
+        double li = log2(std::max(lb.first * H / 1.2, 1e-6)) - 1.0;
+        li = std::max(0.0, std::min((double)(NB - 1), li));
+        int i0 = (int)floor(li);
+        double fr = li - i0;
+        bloomW[i0] += (float)(lb.second * (1.0 - fr));
+        if (i0 + 1 < NB) bloomW[i0 + 1] += (float)(lb.second * fr); else bloomW[i0] += (float)(lb.second * fr);
+    }
+    id<MTLRenderPipelineState> pointPipe = makePipe(@"d1_point_vs", @"d1_point_fs", accFmt, 1);
+    id<MTLRenderPipelineState> curvePipe = makePipe(@"d1_curve_vs", @"d1_curve_fs", accFmt, 1);
+    id<MTLRenderPipelineState> pointExtPipe = makePipe(@"d1_point_vs", @"d1_point_ext_fs", hdrFmt, 1);
+    id<MTLRenderPipelineState> curveExtPipe = makePipe(@"d1_curve_vs", @"d1_curve_ext_fs", hdrFmt, 1);
+    id<MTLRenderPipelineState> brightPipe = makePipe(@"d1_fs_vs", @"d1_bright_fs", hdrFmt, 0);
+    id<MTLRenderPipelineState> downPipe = makePipe(@"d1_fs_vs", @"d1_down_fs", hdrFmt, 0);
+    id<MTLRenderPipelineState> upPipe = makePipe(@"d1_fs_vs", @"d1_up_fs", hdrFmt, 2);
+    id<MTLRenderPipelineState> tonePipe = makePipe(@"d1_fs_vs", @"d1_tone_fs", MTLPixelFormatBGRA8Unorm, 0);
+    id<MTLBuffer> uBuf = [device newBufferWithLength:sizeof(D1U) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> uExtBuf = [device newBufferWithLength:sizeof(D1U) options:MTLResourceStorageModeShared];
+    const bool extOn = pk.anyOpacity && look.extinction > 0.0;
+    const NSUInteger trailVerts = 2 * pk.hdr.trail_samples, arcVerts = 2 * pk.hdr.arc_samples;
+
+    auto pass = [&](id<MTLCommandBuffer> cmd, id<MTLTexture> target, bool clear) {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        return [cmd renderCommandEncoderWithDescriptor:rp];
+    };
+    // the four kind segments of the stream, each one instanced draw; the instance id is the record index
+    auto drawScene = [&](id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> pp, id<MTLRenderPipelineState> cp, id<MTLBuffer> ub, id<MTLTexture> mom) {
+        [e setCullMode:MTLCullModeNone];
+        [e setVertexBuffer:primBuf offset:0 atIndex:0];
+        [e setVertexBuffer:ub offset:0 atIndex:1];
+        [e setVertexTexture:mom atIndex:0];
+        [e setRenderPipelineState:pp];
+        if (pk.hdr.kind_count[0])
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:pk.hdr.kind_count[0] baseInstance:pk.first[0]];
+        if (pk.hdr.kind_count[3])
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:pk.hdr.kind_count[3] baseInstance:pk.first[3]];
+        [e setRenderPipelineState:cp];
+        if (pk.hdr.kind_count[1])
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:trailVerts instanceCount:pk.hdr.kind_count[1] baseInstance:pk.first[1]];
+        if (pk.hdr.kind_count[2])
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:arcVerts instanceCount:pk.hdr.kind_count[2] baseInstance:pk.first[2]];
+    };
+    // one frame: extinction moments, emission, bloom pyramid, film curve into `target`
+    auto renderFrame = [&](int f, id<MTLTexture> target) -> id<MTLCommandBuffer> {
+        d1_fill(pk, look, a, f, W, H, extOn ? 1.0f : 0.0f, (D1U *)uBuf.contents);
+        d1_fill(pk, look, a, f, MW, MH, 2.0f, (D1U *)uExtBuf.contents);
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        if (extOn) {
+            id<MTLRenderCommandEncoder> xe = pass(cmd, momTex, true);
+            drawScene(xe, pointExtPipe, curveExtPipe, uExtBuf, restTex);
+            [xe endEncoding];
+        }
+        id<MTLRenderCommandEncoder> re = pass(cmd, accTex, true);
+        drawScene(re, pointPipe, curvePipe, uBuf, extOn ? momTex : restTex);
+        [re endEncoding];
+        auto fs = [&](id<MTLRenderPipelineState> pp, id<MTLTexture> tgt, id<MTLTexture> s0, bool clear, float dstW, float srcW) {
+            id<MTLRenderCommandEncoder> e2 = pass(cmd, tgt, clear);
+            [e2 setRenderPipelineState:pp];
+            [e2 setFragmentTexture:s0 atIndex:0];
+            [e2 setFragmentBuffer:uBuf offset:0 atIndex:1];
+            simd_float4 kk = simd_make_float4(srcW, 0, 0, 0);
+            [e2 setFragmentBytes:&kk length:sizeof(kk) atIndex:2];
+            [e2 setBlendColorRed:dstW green:dstW blue:dstW alpha:1.0f];
+            [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e2 endEncoding];
+        };
+        fs(brightPipe, bl[0], accTex, true, 0, 1);
+        for (int i = 1; i < NB; ++i) fs(downPipe, bl[i], bl[i - 1], true, 0, 1);
+        for (int i = NB - 1; i >= 1; --i) fs(upPipe, bl[i - 1], bl[i], false, bloomW[i - 1], i == NB - 1 ? bloomW[NB - 1] : 1.0f);
+        id<MTLRenderCommandEncoder> te = pass(cmd, target, true);
+        [te setRenderPipelineState:tonePipe];
+        [te setFragmentTexture:accTex atIndex:0];
+        [te setFragmentTexture:bl[0] atIndex:1];
+        [te setFragmentTexture:(extOn ? momTex : restTex) atIndex:2];
+        [te setFragmentBuffer:uBuf offset:0 atIndex:1];
+        [te drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [te endEncoding];
+        return cmd;
+    };
+
+    if (a.mode == "frames") {
+        std::vector<uint8_t> pix((size_t)W * H * 4);
+        printf("{\"protocol\": \"drsp1\", \"device\": \"%s\", \"metal_compile_s\": %.3f, \"size\": [%d, %d], \"cut\": \"%s\", \"primitives\": %zu, \"kind_counts\": %s,\n"
+               " \"seal224\": \"%s\", \"seal224_sha256\": \"%s\", \"seal_verify_ms\": %.3f, \"shader_spec_sha256\": \"%s\",\n"
+               " \"accumulation\": \"%s\", \"bloom_levels\": %d, \"extinction_pass\": %s, \"tone_curve\": \"%s\", \"frames\": [\n",
+               device.name.UTF8String, compileS, W, H, a.cut.c_str(), nRec, kinds, drsp1_status_name(pk.sealStatus), pk.sealSha.c_str(), pk.sealMs,
+               specSha.c_str(), a.accum == 16 ? "rgba16float" : "rgba32float", NB, extOn ? "true" : "false", look.agx ? "agx" : "aces");
+        bool first = true;
+        for (int f : a.frames) {
+            if (f < 0 || f >= pk.nCam) continue;
+            std::vector<double> gpu, wall;
+            for (int r = 0; r < std::max(1, a.repeat); ++r) {
+                double w0 = now_s();
+                id<MTLCommandBuffer> cmd = renderFrame(f, ldrTex);
+                [cmd commit]; [cmd waitUntilCompleted];
+                wall.push_back((now_s() - w0) * 1e3);
+                gpu.push_back((cmd.GPUEndTime - cmd.GPUStartTime) * 1e3);
+            }
+            [ldrTex getBytes:pix.data() bytesPerRow:(NSUInteger)W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            char name[512]; snprintf(name, sizeof(name), "%s/engine_%s_%04d.png", a.out.c_str(), a.cut.c_str(), f);
+            if (a.png) write_png(name, pix.data(), W, H);
+            if (a.bgra) {
+                char raw[512]; snprintf(raw, sizeof(raw), "%s/engine_%s_%04d.bgra", a.out.c_str(), a.cut.c_str(), f);
+                FILE *fo = fopen(raw, "wb");
+                if (fo) { fwrite(pix.data(), 1, pix.size(), fo); fclose(fo); }
+            }
+            D1Stats st = d1_stats(pix.data(), (size_t)W * H);
+            std::sort(gpu.begin(), gpu.end()); std::sort(wall.begin(), wall.end());
+            printf("%s  {\"frame\": %d, \"gpu_ms_median\": %.3f, \"gpu_ms_min\": %.3f, \"wall_ms_median\": %.3f, \"runs\": %zu, \"pixels_sha256\": \"%s\",\n"
+                   "   \"picture\": {\"black_fraction\": %.5f, \"white_fraction\": %.5f, \"saturated_fraction\": %.5f, \"mean_luma\": %.4f, \"luma_p50\": %.4f, \"luma_p99\": %.4f}}",
+                   first ? "" : ",\n", f, gpu[gpu.size() / 2], gpu[0], wall[wall.size() / 2], gpu.size(), sha256_hex(pix.data(), pix.size()).c_str(),
+                   st.black, st.white, st.saturated, st.meanLuma, st.p50, st.p99);
+            first = false;
+            fflush(stdout);
+        }
+        printf("\n]}\n");
+        return 0;
+    }
+
+    // film: every frame rendered into a pixel buffer of the hardware encoder
+    if (a.movie.empty()) { fprintf(stderr, "film mode needs --movie FILE\n"); return 2; }
+    NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:a.movie.c_str()]];
+    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:&err];
+    if (!writer) { fprintf(stderr, "asset writer: %s\n", err.localizedDescription.UTF8String); return 1; }
+    bool hevc = a.codec != "h264";
+    NSDictionary *comp = hevc
+        ? @{AVVideoAverageBitRateKey: @(a.bitrateMbps * 1000000), AVVideoExpectedSourceFrameRateKey: @30, AVVideoMaxKeyFrameIntervalKey: @30}
+        : @{AVVideoAverageBitRateKey: @(a.bitrateMbps * 1000000), AVVideoExpectedSourceFrameRateKey: @30, AVVideoMaxKeyFrameIntervalKey: @30,
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel};
+    NSDictionary *vs = @{AVVideoCodecKey: hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
+                         AVVideoWidthKey: @(W), AVVideoHeightKey: @(H),
+                         AVVideoColorPropertiesKey: @{AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                                      AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                                      AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2},
+                         AVVideoCompressionPropertiesKey: comp};
+    AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vs];
+    input.expectsMediaDataInRealTime = NO;
+    NSDictionary *pba = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                          (id)kCVPixelBufferWidthKey: @(W), (id)kCVPixelBufferHeightKey: @(H),
+                          (id)kCVPixelBufferMetalCompatibilityKey: @YES, (id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:pba];
+    [writer addInput:input];
+    if (![writer startWriting]) { fprintf(stderr, "startWriting: %s\n", writer.error.localizedDescription.UTF8String); return 1; }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+    CVMetalTextureCacheRef cache = NULL;
+    CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &cache);
+    std::vector<double> gpuMs;
+    std::string firstSha, lastSha;
+    CC_SHA256_CTX all; CC_SHA256_Init(&all);
+    double t0 = now_s();
+    int outIndex = 0;
+    for (int f : a.frames) {
+        if (f < 0 || f >= pk.nCam) continue;
+        CVPixelBufferRef pb = NULL;
+        while (!adaptor.pixelBufferPool) usleep(1000);
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb);
+        if (!pb) { fprintf(stderr, "no pixel buffer\n"); return 1; }
+        CVMetalTextureRef mt = NULL;
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &mt);
+        id<MTLCommandBuffer> cmd = renderFrame(f, CVMetalTextureGetTexture(mt));
+        [cmd commit]; [cmd waitUntilCompleted];
+        gpuMs.push_back((cmd.GPUEndTime - cmd.GPUStartTime) * 1e3);
+        if (a.digest) {
+            CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+            CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+            for (int y = 0; y < H; ++y) CC_SHA256_Update(&ctx, base + (size_t)y * bpr, (CC_LONG)((size_t)W * 4));
+            unsigned char hh[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(hh, &ctx);
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            char hs[65]; for (int i = 0; i < 32; ++i) snprintf(hs + 2 * i, 3, "%02x", hh[i]);
+            if (firstSha.empty()) firstSha = hs;
+            lastSha = hs;
+            CC_SHA256_Update(&all, hh, 32);
+        }
+        while (!input.readyForMoreMediaData) usleep(500);
+        if (![adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(outIndex, 30)]) {
+            fprintf(stderr, "append failed at frame %d: %s\n", f, writer.error.localizedDescription.UTF8String); return 1;
+        }
+        CFRelease(mt); CVPixelBufferRelease(pb);
+        ++outIndex;
+    }
+    double tRender = now_s() - t0;
+    [input markAsFinished];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    double tTotal = now_s() - t0;
+    if (writer.status != AVAssetWriterStatusCompleted) { fprintf(stderr, "writer failed: %s\n", writer.error.localizedDescription.UTF8String); return 1; }
+    unsigned char ch[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(ch, &all);
+    char chain[65]; for (int i = 0; i < 32; ++i) snprintf(chain + 2 * i, 3, "%02x", ch[i]);
+    std::vector<double> g = gpuMs; std::sort(g.begin(), g.end());
+    double gsum = 0; for (double v : g) gsum += v;
+    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil];
+    NSMutableString *js = [NSMutableString string];
+    [js appendFormat:@"{\n \"result\": \"drsp1 film read-out\",\n \"protocol\": \"drsp1\",\n \"device\": \"%s\",\n \"cut\": \"%s\",\n \"size\": [%d, %d],\n \"frames\": %d,\n",
+        device.name.UTF8String, a.cut.c_str(), W, H, outIndex];
+    [js appendFormat:@" \"primitives\": %zu,\n \"kind_counts\": %s,\n \"lattice_modulus\": %u,\n \"seal224_sha256\": \"%s\",\n \"shader_spec_sha256\": \"%s\",\n",
+        nRec, kinds, M, pk.sealSha.c_str(), specSha.c_str()];
+    [js appendFormat:@" \"render_and_encode_wall_s\": %.3f,\n \"wall_s_including_file_finish\": %.3f,\n \"frames_per_second\": %.3f,\n",
+        tRender, tTotal, outIndex / std::max(tTotal, 1e-9)];
+    if (!g.empty())
+        [js appendFormat:@" \"gpu_ms_per_frame\": {\"sum\": %.1f, \"median\": %.3f, \"min\": %.3f, \"p95\": %.3f, \"max\": %.3f},\n",
+            gsum, g[g.size() / 2], g.front(), g[(size_t)(g.size() * 0.95)], g.back()];
+    [js appendFormat:@" \"encode\": {\"codec\": \"%s\", \"hardware\": \"VideoToolbox\", \"target_mbps\": %d, \"file\": \"%s\", \"bytes\": %llu},\n",
+        hevc ? "hevc" : "h264", a.bitrateMbps, a.movie.c_str(), [attr fileSize]];
+    [js appendFormat:@" \"frame_digest\": \"sha256 of the BGRA8 pixels of each frame before encoding\",\n \"frame_digest_chain_sha256\": \"%s\",\n \"first_frame_sha256\": \"%s\",\n \"last_frame_sha256\": \"%s\"\n}\n",
+        chain, firstSha.c_str(), lastSha.c_str()];
+    printf("%s", js.UTF8String);
+    if (!a.receipt.empty()) [js writeToFile:[NSString stringWithUTF8String:a.receipt.c_str()] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return 0;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         Args a;
         if (argc < 2) {
             fprintf(stderr, "usage: denserender_metal points|frames|film|gates [--state DIR] [--cut landscape|portrait] [--size WxH]\n"
                             "       [--frames A,B,C | A-B] [--out DIR] [--repeat N] [--movie FILE] [--codec hevc|h264] [--bitrate MBPS]\n"
-                            "       [--receipt FILE] [--digest 0|1] [--stage 0|1] [--png 0|1] [--exposure X] [--bloom X] [--bloom-thr X]\n");
+                            "       [--receipt FILE] [--digest 0|1] [--stage 0|1] [--png 0|1] [--exposure X] [--bloom X] [--bloom-thr X]\n"
+                            "       drsp1 packs: [--tonemap aces|agx] [--halo X] [--halo-scale X] [--extinction X] [--scintillation X]\n"
+                            "       [--contrast X] [--splat-scale X] [--accum 16|32] [--bgra 0|1]\n");
             return 2;
         }
         a.mode = argv[1];
         for (int i = 2; i < argc; ++i) {
             std::string k = argv[i];
             auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", k.c_str()); exit(2); } return argv[++i]; };
+            a.given.insert(k);
             if (k == "--state") a.state = next();
+            else if (k == "--tonemap") a.tonemap = next();
+            else if (k == "--halo") a.halo = (float)atof(next().c_str());
+            else if (k == "--halo-scale") a.haloScale = (float)atof(next().c_str());
+            else if (k == "--extinction") a.extinction = (float)atof(next().c_str());
+            else if (k == "--scintillation") a.scint = (float)atof(next().c_str());
+            else if (k == "--splat-scale") a.splatScale = (float)atof(next().c_str());
+            else if (k == "--contrast") a.contrast = (float)atof(next().c_str());
+            else if (k == "--accum") a.accum = atoi(next().c_str());
+            else if (k == "--bgra") a.bgra = atoi(next().c_str());
             else if (k == "--cut") a.cut = next();
             else if (k == "--out") a.out = next();
             else if (k == "--movie") a.movie = next();
@@ -1374,6 +2665,14 @@ int main(int argc, const char **argv) {
         }
         if (a.frames.empty()) a.frames.push_back(0);
         if (a.cut == "portrait" && a.width > a.height) std::swap(a.width, a.height);
+
+        // the pack names its protocol; every other name is refused
+        std::string protocol = scene_protocol(a.state);
+        if (protocol == "drsp1") return d1_main(a);
+        if (protocol != "aquarius-legacy") {
+            fprintf(stderr, "nonconforming_peer: scene protocol '%s' (this engine runs drsp1 and aquarius-legacy)\n", protocol.c_str());
+            return 3;
+        }
 
         Consts c = load_consts(a.state);
         RingModes rm; rm.init(c);
