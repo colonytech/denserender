@@ -8,11 +8,13 @@
 
 **native softspace gpu render engine for resolution-unbounded analytic rendering, reversible integer phase manifolds, and cross-platform vulkan / metal / directx 12 execution.**
 
+render the bundled twelve-vessel `aquarius-loop` and check its rewind. on apple m6, metal drew landscape frame 0 at 7680 × 4320 in 39.073 ms of gpu time. the state check rewound all 1,800 steps with zero residual. [reproduce the m6 run](docs/aquarius-loop-m6.md).
+
 `denserender` holds every particle and trajectory coordinate directly on a bijective integer phase lattice (`z_m x z_m`, `m = 22,500 x 2^16 = 1,474,560,000 = 2^18 * 3^2 * 5^4`), evolves state through exact zero-erasure modular additions with `o(1)` algebraic frame composition, and evaluates closed-form ribbon coverage, open-shutter motion convolution, analytic glass shells, optical depth-of-field layering, bloom, and film response in a single gpu boundary pass at arbitrary output dimensions (`--size WxH`).
 
 the engines run two scene protocols on that lattice. [`drsp1`](docs/drsp1.md) is the universal scene protocol: a sealed stream of 80-byte primitives (`point_splat`, `phase_ribbon`, `filament_arc`, `analytic_orb`) of any count, which carries point clouds, harmonic ribbons, filaments and analytic video with zero scene geometry compiled into the kernels. `aquarius-legacy` is the twelve-vessel loop pack bundled in [aquarius-loop](scenes/aquarius-loop/).
 
-the five files in [aquarius-loop](scenes/aquarius-loop/) total **5,258,005 bytes**. the pack includes both camera paths. one cut draws 1,800 frames at 3840 × 2160. at four bytes per pixel, that gives 59,719,680,000 bytes of raw video, **11,358×** the size of the pack. on apple m6, metal rendered a 7680 × 4320 frame in 183.7 ms of gpu time.
+the five files in [aquarius-loop](scenes/aquarius-loop/) total **5,258,005 bytes**. the pack includes both camera paths. one cut draws 1,800 frames at 3840 × 2160. at four bytes per pixel, that gives 59,719,680,000 bytes of raw video, **11,358×** the size of the pack.
 
 ## backends & platform support
 
