@@ -1,0 +1,6 @@
+{"glean": "0.8.0", "world": "drsp1_lattice", "closed": true, "bytes": "sizeof(int64_t) * (64) + sizeof(int64_t) * (64) + sizeof(int64_t) * (64) + sizeof(int64_t) * (64)",
+ "registers": [{"name": "phase", "type": "int64_t", "from": -9223372036854775808, "numbers": 18446744073709551616, "laid": ["64"]}, {"name": "lum", "type": "int64_t", "from": -9223372036854775808, "numbers": 18446744073709551616, "laid": ["64"]}, {"name": "dp", "type": "int64_t", "from": -9223372036854775808, "numbers": 18446744073709551616, "laid": ["64"]}, {"name": "dl", "type": "int64_t", "from": -9223372036854775808, "numbers": 18446744073709551616, "laid": ["64"]}, {"name": "c", "type": "uint64_t", "from": 0, "numbers": 18446744073709551616, "laid": []}],
+ "lent": ["c"],
+ "fns": ["drsp1_mul"],
+ "laws": [{"name": "drsp1_step", "given": "drsp1_lattice *w, int64_t n", "rungs": 0, "borrows": 2, "strung": 0, "asks": []}, {"name": "drsp1_jump", "given": "drsp1_lattice *w, int64_t n, int64_t frames", "rungs": 0, "borrows": 2, "strung": 0, "asks": []}],
+ "foreign": []}
