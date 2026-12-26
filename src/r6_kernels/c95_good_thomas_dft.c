@@ -626,7 +626,10 @@ static void fft_radix2_ct(int n, cpx_t *a, int dir, OpCount *ops) {
  *   To ensure a 100% apples-to-apples comparison against Cooley-Tukey radix-2, we charge the
  *   EXACT SAME 4 real muls + 2 real adds per non-trivial complex multiply in BOTH algorithms!
  */
-static void fft_split_radix_rec(int n, const cpx_t *in, int stride, cpx_t *out, int dir, OpCount *ops) {
+/* noinline: gcc -O3 inlining this recursion loses the stride bound
+ * (axes <= 32, validated by caller) and -Werror=array-bounds fires
+ * on in+stride; clang is unaffected. */
+static __attribute__((noinline)) void fft_split_radix_rec(int n, const cpx_t *in, int stride, cpx_t *out, int dir, OpCount *ops) {
     if (n == 1) {
         out[0] = in[0];
         return;
@@ -1041,7 +1044,7 @@ int c95_good_thomas_dft_4axes_f64(const int axes[4],
             if (gcd_int(axes[i], axes[j]) != 1) return -3;
         }
     }
-    cpx_t *cin = (cpx_t *)malloc((size_t)n * sizeof(cpx_t));
+    cpx_t *cin = (cpx_t *)calloc((size_t)n, sizeof(cpx_t));
     cpx_t *cout = (cpx_t *)malloc((size_t)n * sizeof(cpx_t));
     if (!cin || !cout) {
         free(cin);

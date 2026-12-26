@@ -18,7 +18,7 @@ ifeq ($(UNAME_S),Darwin)
 	@if command -v cargo >/dev/null 2>&1; then $(MAKE) wgpu; fi
 	$(MAKE) energy
 else
-	$(MAKE) wgpu
+	@if command -v cargo >/dev/null 2>&1; then $(MAKE) wgpu; else echo "[denserender] cargo not found: skipping engines/wgpu (install Rust to build it); C kernels built."; fi
 endif
 
 r6-kernels: $(R6_DIR)/libr6_kernels.a $(R6_DIR)/c95_good_thomas_dft $(R6_DIR)/c95_entropy_stratification
